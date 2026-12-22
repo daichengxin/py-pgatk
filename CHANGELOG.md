@@ -47,9 +47,9 @@
   `COSMIC_PASSWORD` or an interactive prompt, and redirects strip auth headers.
 - CI pins Rust 1.88 (MSRV tested explicitly), release artifacts include SHA-256
   checksums and tag/version validation, and the Docker image builds for amd64
-  and arm64. Added the README Python-to-Rust migration table and final Python
-  bridge source under `compat/py-pgatk`; removed Python lint configs and
-  sanitized the human-scale benchmark report.
+  and arm64. Added the README Python-to-Rust migration table; removed Python
+  lint configs and sanitized the human-scale benchmark report. No further
+  Python `pgatk` release will be published.
 - Added GitHub release workflow for Linux and macOS (x86_64 and arm64)
   binaries.
 

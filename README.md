@@ -52,11 +52,11 @@ and decoy generation moved to `andes database`.
 | `pgatk_python` / PyO3 bindings (`import pgatk`) | Removed; use the Rust `pgatk` binary or Docker image |
 | Other `pgatk` commands | Same subcommand name in the Rust `pgatk` binary (`--help` lists every option and alias) |
 
-The last Python compatibility bridge (`pgatk` 0.0.28 source in
-[`compat/py-pgatk`](compat/py-pgatk/)) is release tooling only, not part of the
-Rust runtime: it forwards active commands to the Rust binary and exits with the
-migration pointers above for removed commands, so pinned Python pipelines fail
-with a clear message instead of silently staying on old code.
+The Python `pgatk` package is retired: no further Python releases will be
+published. PyPI `pgatk` 0.0.27 remains the frozen legacy artifact; existing
+Python pipelines should migrate to the Rust binary or Docker image (and
+`andes database` / `onsite variant` for the moved commands) using the table
+above.
 
 ### Build from source
 
