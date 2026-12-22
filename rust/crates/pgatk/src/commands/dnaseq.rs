@@ -4,7 +4,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use anyhow::Result;
-use pgatk_core::fasta::FastaDb;
+use pgatk_core::fasta::{parse_cds_range_value, FastaDb};
 use pgatk_core::logging;
 use pgatk_core::variant::write_output;
 use serde_yaml::Value;
@@ -188,23 +188,16 @@ pub fn run(args: DnaseqToProteindbArgs) -> Result<()> {
 
         if has_cds && !skip_including_all_cds {
             let cds = key_values.get("CDS").unwrap();
-            let parsed: Option<Vec<i64>> = cds
-                .split('-')
-                .map(|x| x.trim().parse::<i64>().ok())
-                .collect();
-            match parsed {
-                Some(nums) if nums.len() >= 2 => {
-                    let sliced = py_slice(ref_seq, nums[0] - 1, nums[1]);
-                    let ref_orfs = get_orfs_dna(&sliced, translation_table, 1, 0, true)?;
-                    write_output(&mut out, &record.id, &desc, &ref_orfs, &[])?;
-                }
-                _ => {
-                    logging::warning(&format!(
-                        "Could not extract cds position from fasta header for: {} {}",
-                        record.id, desc
-                    ));
-                }
-            }
+            let (start, end) = parse_cds_range_value(cds).map_err(|err| {
+                anyhow::anyhow!(
+                    "invalid CDS range in FASTA header for {} ({}): {err}",
+                    record.id,
+                    desc
+                )
+            })?;
+            let sliced = py_slice(ref_seq, start - 1, end);
+            let ref_orfs = get_orfs_dna(&sliced, translation_table, 1, 0, true)?;
+            write_output(&mut out, &record.id, &desc, &ref_orfs, &[])?;
         }
     }
     out.flush()?;

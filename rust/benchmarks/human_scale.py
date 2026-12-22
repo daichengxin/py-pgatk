@@ -12,13 +12,13 @@ Example:
   python rust/benchmarks/human_scale.py \
     --rust rust/target/release/pgatk \
     --python /path/to/py39/bin/python \
-    --python-src /tmp/pgatk-py-base \
+    --python-src /path/to/legacy-pgatk-checkout \
     --protein-fasta proteins.fasta \
     --psm-csv psms.csv \
     --threads 8
 
-The legacy Python checkout must be from before the generation commands were
-removed, and `PGATK_USE_PYTHON=1` is set so its Click CLI does not dispatch to
+The legacy Python checkout must be a local checkout from before the generation
+commands were removed, and `PGATK_USE_PYTHON=1` is set so its Click CLI does not dispatch to
 the Rust extension.
 """
 

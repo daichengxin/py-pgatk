@@ -151,6 +151,31 @@ fn peptide_blast_protein(fasta: &[u8], peptide: &[u8]) -> Option<String> {
 }
 
 pub fn run(args: BlastGetPositionArgs) -> Result<()> {
+    let yaml = match args.config_file.as_deref() {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("read config file {path}"))?;
+            serde_yaml::from_str::<serde_yaml::Value>(&text)
+                .with_context(|| format!("parse config file {path}"))?
+        }
+        None => serde_yaml::Value::Null,
+    };
+    let config_value = |key: &str| -> Option<String> {
+        let root = yaml.get("blast_get_position").unwrap_or(&yaml);
+        root.get(key)
+            .and_then(pgatk_core::config::as_string)
+            .filter(|v| !v.trim().is_empty())
+    };
+    let reference_database = args
+        .input_reference_database
+        .clone()
+        .or_else(|| config_value("input_reference_database"))
+        .context("input_reference_database must be given with -r or in the config file")?;
+    let number_of_processes = args
+        .number_of_processes
+        .clone()
+        .or_else(|| config_value("number_of_processes"));
+
     let input_delim = delimiter_for(Path::new(&args.input_psm_to_blast))?;
     let output_delim = delimiter_for(Path::new(&args.output_psm)).unwrap_or(b'\t');
     let mut table = read_table(Path::new(&args.input_psm_to_blast), input_delim)?;
@@ -168,7 +193,7 @@ pub fn run(args: BlastGetPositionArgs) -> Result<()> {
 
     // Reference index: sequence -> set of accessions.
     let mut fasta_ids: IndexMap<Vec<u8>, HashSet<String>> = IndexMap::new();
-    for record in read_fasta(Path::new(&args.input_reference_database))? {
+    for record in read_fasta(Path::new(&reference_database))? {
         fasta_ids
             .entry(record.sequence.clone())
             .or_default()
@@ -233,8 +258,7 @@ pub fn run(args: BlastGetPositionArgs) -> Result<()> {
         }
     }
 
-    let threads = args
-        .number_of_processes
+    let threads = number_of_processes
         .as_deref()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|n| *n > 0);
@@ -306,7 +330,12 @@ pub fn run(args: BlastGetPositionArgs) -> Result<()> {
                 .get(usi_col)
                 .and_then(|v| v.parse::<f64>().ok())
                 .unwrap_or(f64::NAN);
-            av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
+            match (av.is_nan(), bv.is_nan()) {
+                (true, true) => std::cmp::Ordering::Equal,
+                (true, false) => std::cmp::Ordering::Greater,
+                (false, true) => std::cmp::Ordering::Less,
+                (false, false) => av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal),
+            }
         });
     } else {
         out_rows.sort_by(|a, b| {
@@ -364,6 +393,45 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn config_file_supplies_reference_and_nan_sort_is_stable() {
+        let dir = tempdir().unwrap();
+        let fasta = dir.path().join("ref.fa");
+        std::fs::write(&fasta, ">ref\nMPEPTIDEK\n").unwrap();
+        let input = dir.path().join("in.csv");
+        std::fs::write(
+            &input,
+            "sequence,usi\nMPEPTIDEK,NaN\nMPEPTIDEK,10\nMPEPTIDEK,2\n",
+        )
+        .unwrap();
+        let output = dir.path().join("out.csv");
+        let config = dir.path().join("blast.yaml");
+        std::fs::write(
+            &config,
+            format!(
+                "blast_get_position:\n  input_reference_database: {}\n  number_of_processes: 1\n",
+                fasta.display()
+            ),
+        )
+        .unwrap();
+
+        run(BlastGetPositionArgs {
+            config_file: Some(config.to_string_lossy().into_owned()),
+            input_psm_to_blast: input.to_string_lossy().into_owned(),
+            output_psm: output.to_string_lossy().into_owned(),
+            input_reference_database: None,
+            number_of_processes: None,
+        })
+        .unwrap();
+        let text = std::fs::read_to_string(output).unwrap();
+        let usis: Vec<&str> = text
+            .lines()
+            .skip(1)
+            .map(|line| line.split(',').nth(1).unwrap())
+            .collect();
+        assert_eq!(usis, vec!["2", "10", ""]);
+    }
+
+    #[test]
     fn nested_peptides_are_canonical() {
         let dir = tempdir().unwrap();
         let fasta = dir.path().join("ref.fa");
@@ -376,7 +444,7 @@ mod tests {
             config_file: None,
             input_psm_to_blast: input.to_string_lossy().into_owned(),
             output_psm: output.to_string_lossy().into_owned(),
-            input_reference_database: fasta.to_string_lossy().into_owned(),
+            input_reference_database: Some(fasta.to_string_lossy().into_owned()),
             number_of_processes: None,
         })
         .unwrap();

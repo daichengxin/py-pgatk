@@ -24,12 +24,39 @@ docker run --rm ghcr.io/bigbio/pgatk:latest pgatk --help
 
 The published image is a pure Rust binary with `gffread` and `bedtools`;
 use a release tag (for example `0.1.0`) for reproducible runs. It is built for
-`linux/amd64`. Prebuilt binaries for Linux and macOS are attached to GitHub
+`linux/amd64` and `linux/arm64`. Prebuilt binaries for Linux and macOS are attached to GitHub
 releases.
 
 The legacy Python `pgatk` package on PyPI (0.0.27) is frozen and no longer
 maintained; use this Rust release instead. SpectrumAI moved to `onsite variant`
 and decoy generation moved to `andes database`.
+
+### Migrating from Python `pgatk`
+
+| Removed Python command / option | Replacement |
+|---|---|
+| `pip install pgatk` | Docker image `ghcr.io/bigbio/pgatk:<version>`, a GitHub release binary, or `cargo install --path rust/crates/pgatk --locked` |
+| `import pgatk` / Python API | No Python API; invoke the `pgatk` CLI binary or its Docker image |
+| `pgatk generate-database` / `generate-decoy` | `andes database --fasta TARGET.fa --output TARGET_DECOY.fa` in [bigbio/andes](https://github.com/bigbio/andes) |
+| `-in/--input_database`, `-out/--output_database` | `andes database --fasta`, `--output` |
+| `-m/--method` (`protein-reverse`, `protein-shuffle`, `decoypyrat`, `pgdbdeep`) | `--decoy-strategy` with the same four values (`protein-reverse`, `protein-shuffle`, `decoypyrat`, `pgdbdeep`) |
+| `-d/--decoy_prefix` | `andes database --decoy-prefix` |
+| `-e/--enzyme`, `-s/--max_missed_cleavages`, `--min_peptide_length`, `--max_peptide_length` | `andes database --enzyme`, `--max-missed-cleavages`, `--min-length`, `--max-length` |
+| `--cleavage_position`, `--do_not_switch`, `--do_not_shuffle`, `--max_iterations`, `--temp_file`, `--no_isobaric`, `--keep_target_hits`, `--memory_save` | Not exposed one-to-one; use the `andes database` digest/decoy settings for the search digest |
+| `pgatk spectrumai` | `onsite variant -in RUN.mzML -id PSMS.tsv -out VARIANT.tsv` in [bigbio/onsite](https://github.com/bigbio/onsite) |
+| `-p/--mzml_path`, `-f/--mzml_files` | `onsite variant -i/--in-file` (one mzML per invocation; split multi-run tables by `reference_file_name`) |
+| `-i/--infile_name`, `-o/--outfile_name` | `onsite variant -d/--id-file`, `-o/--out-file` |
+| `-ion/--ions_tolerance`, `-r/--relative` | `onsite variant --fragment-mass-tolerance`, `--fragment-mass-unit` (`Da` or `ppm`) |
+| `-n/--number_of_processes`, `-m/--mztab` | Not exposed; run per file / convert the table to the spectrumAI PSM schema |
+| `cosmic-downloader -p/--password` (argv secret) | `COSMIC_PASSWORD` environment variable, interactive prompt, or the config file |
+| `pgatk_python` / PyO3 bindings (`import pgatk`) | Removed; use the Rust `pgatk` binary or Docker image |
+| Other `pgatk` commands | Same subcommand name in the Rust `pgatk` binary (`--help` lists every option and alias) |
+
+The last Python compatibility bridge (`pgatk` 0.0.28 source in
+[`compat/py-pgatk`](compat/py-pgatk/)) is release tooling only, not part of the
+Rust runtime: it forwards active commands to the Rust binary and exits with the
+migration pointers above for removed commands, so pinned Python pipelines fail
+with a clear message instead of silently staying on old code.
 
 ### Build from source
 

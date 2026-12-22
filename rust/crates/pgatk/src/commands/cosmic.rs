@@ -8,7 +8,9 @@ use pgatk_core::config::{self, as_string, comma_list, Params};
 use pgatk_core::fasta::{open_text, read_fasta, FastaRecord};
 use pgatk_core::logging;
 use pgatk_core::translate::translate;
-use pgatk_graph::{GraphBuilder, GraphMetadata, OriginDraft, ProteinRow, SCHEMA_VERSION};
+use pgatk_graph::{
+    CarrierRow, GraphBuilder, GraphMetadata, OriginDraft, ProteinRow, SampleRow, SCHEMA_VERSION,
+};
 use serde_yaml::Value;
 
 use crate::cli::CosmicToProteindbArgs;
@@ -89,12 +91,22 @@ pub fn run(args: CosmicToProteindbArgs) -> Result<()> {
 
     let gene_records = read_fasta(Path::new(&genes_file))?;
     let mut cosmic_cds_db: HashMap<String, Vec<FastaRecord>> = HashMap::new();
+    let mut reference_proteins: Vec<String> = Vec::with_capacity(gene_records.len());
     for record in gene_records {
+        let leading = record
+            .sequence
+            .iter()
+            .take_while(|&&b| b == b'N' || b == b'n')
+            .count();
+        reference_proteins.push(translate(&record.sequence[leading..], 1, false)?);
         cosmic_cds_db
             .entry(record.id.clone())
             .or_default()
             .push(record);
     }
+    let graph_reference_md5 = graph_out.as_ref().map(|_| {
+        pgatk_graph::reference_proteome_md5(reference_proteins.iter().map(|s| s.as_bytes()))
+    });
 
     let mut sample_groups: HashMap<String, String> = HashMap::new();
     if !clinical_sample_file.is_empty() && !filter_column.is_empty() {
@@ -142,6 +154,19 @@ pub fn run(args: CosmicToProteindbArgs) -> Result<()> {
         ));
     }
 
+    let first_col = |names: &[&str]| -> Option<usize> {
+        names
+            .iter()
+            .find_map(|name| col_header.iter().position(|c| c == name))
+    };
+    let sample_col = first_col(&["COSMIC_SAMPLE_ID"]);
+    let mutation_id_col = first_col(&["GENOMIC_MUTATION_ID", "MUTATION_ID"]);
+    let chrom_col = first_col(&["CHROMOSOME"]);
+    let start_col = first_col(&["GENOME_START"]);
+    let ref_col = first_col(&["GENOMIC_WT_ALLELE"]);
+    let alt_col = first_col(&["GENOMIC_MUT_ALLELE"]);
+    let zygosity_col = first_col(&["MUTATION_ZYGOSITY"]);
+
     let mut max_col = gene_col
         .max(enst_col)
         .max(cds_col)
@@ -158,6 +183,7 @@ pub fn run(args: CosmicToProteindbArgs) -> Result<()> {
 
     let mut out = BufWriter::new(File::create(&output_file)?);
     let mut mutation_dic: HashSet<String> = HashSet::new();
+    let mut seen_carriers: HashSet<(String, String)> = HashSet::new();
     let mut groups_order: Vec<String> = Vec::new();
     let mut groups_mutations: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let mut ref_mismatch_count = 0usize;
@@ -257,29 +283,58 @@ pub fn run(args: CosmicToProteindbArgs) -> Result<()> {
 
         if !mut_pro_seq.is_empty() {
             let entry = format!(">{fasta_header}\n{mut_pro_seq}\n");
+            if let Some(builder) = graph.as_mut() {
+                let accession = if enst.is_empty() { gene } else { enst };
+                let protein_id = format!("COSMIC:{}:{}", gene, md5_short(&canonical_seq));
+                let row = |idx: Option<usize>| -> Option<String> {
+                    idx.and_then(|i| row.get(i))
+                        .map(|v| v.trim())
+                        .filter(|v| !v.is_empty() && *v != ".")
+                        .map(str::to_string)
+                };
+                let alteration_id = builder.add_variant(
+                    ProteinRow::new(
+                        protein_id,
+                        accession.to_string(),
+                        Some(gene.to_string()),
+                        Some(enst.to_string()),
+                        canonical_seq.clone(),
+                    ),
+                    &mut_pro_seq,
+                    Some(mutation_type.to_string()),
+                    OriginDraft {
+                        fasta_header: fasta_header.clone(),
+                        chrom: row(chrom_col),
+                        pos: row(start_col).and_then(|v| v.parse::<u64>().ok()),
+                        ref_allele: row(ref_col),
+                        alt_allele: row(alt_col),
+                        transcript: Some(enst.to_string()),
+                        source_database: Some("COSMIC".to_string()),
+                        record_id: row(mutation_id_col),
+                        evidence: Some(mutation_type.to_string()),
+                        ..Default::default()
+                    },
+                )?;
+                if let (Some(alteration_id), Some(sample_id)) = (alteration_id, row(sample_col)) {
+                    builder.add_sample(SampleRow {
+                        sample_id: sample_id.clone(),
+                        cohort: None,
+                        ancestry: None,
+                        metadata_json: None,
+                    });
+                    if seen_carriers.insert((alteration_id.clone(), sample_id.clone())) {
+                        builder.add_carrier(CarrierRow {
+                            alteration_id,
+                            sample_id,
+                            genotype: row(zygosity_col),
+                            phase_set: None,
+                            haplotype: None,
+                        });
+                    }
+                }
+            }
             if mutation_dic.insert(fasta_header.clone()) {
                 out.write_all(entry.as_bytes())?;
-                if let Some(builder) = graph.as_mut() {
-                    let protein_id = format!("COSMIC:{}:{}", gene, md5_short(&canonical_seq));
-                    builder.add_variant(
-                        ProteinRow::new(
-                            protein_id,
-                            gene.to_string(),
-                            Some(gene.to_string()),
-                            Some(enst.to_string()),
-                            canonical_seq.clone(),
-                        ),
-                        &mut_pro_seq,
-                        Some(mutation_type.to_string()),
-                        OriginDraft {
-                            fasta_header: fasta_header.clone(),
-                            transcript: Some(enst.to_string()),
-                            source_database: Some("COSMIC".to_string()),
-                            evidence: Some(mutation_type.to_string()),
-                            ..Default::default()
-                        },
-                    )?;
-                }
             }
             if split_by_filter_column {
                 if let Some(g) = group {
@@ -339,7 +394,7 @@ pub fn run(args: CosmicToProteindbArgs) -> Result<()> {
         let metadata = GraphMetadata {
             schema_version: SCHEMA_VERSION,
             pgatk_version: env!("CARGO_PKG_VERSION").to_string(),
-            reference_proteome_md5: String::new(),
+            reference_proteome_md5: graph_reference_md5.unwrap_or_default(),
             assembly: None,
             annotation_release: None,
             settings: serde_json::json!({

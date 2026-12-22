@@ -5,7 +5,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use pgatk_core::config::{self, as_string, comma_list, Params};
-use pgatk_core::fasta::{open_text, read_fasta, read_to_string};
+use pgatk_core::fasta::{open_text, parse_cds_range, read_fasta, read_to_string};
 use pgatk_core::gff::{FeatureIndex, FeatureRegion};
 use pgatk_core::logging;
 use pgatk_graph::{GraphBuilder, GraphMetadata, OriginDraft, ProteinRow, SCHEMA_VERSION};
@@ -71,23 +71,16 @@ fn maf_chrom_alias(name: &str) -> String {
     }
 }
 
-fn parse_cbio_fasta_header(description: &str, biotype_str: &str) -> (Vec<i64>, String, String) {
-    let mut cds_info = Vec::new();
+fn parse_cbio_fasta_header(
+    description: &str,
+    biotype_str: &str,
+) -> Result<(Vec<i64>, String, String)> {
+    let cds_info = match parse_cds_range(description)? {
+        Some((start, end)) => vec![start, end],
+        None => Vec::new(),
+    };
     let mut biotype = String::new();
     let mut gene_name = String::new();
-    for token in description.split(' ') {
-        let stripped = token.trim_matches(|c| c == '[' || c == ']');
-        if let Some(rest) = stripped.strip_prefix("CDS=") {
-            let parsed: Option<Vec<i64>> = rest
-                .split('-')
-                .map(|x| x.trim().parse::<i64>().ok())
-                .collect();
-            if let Some(v) = parsed {
-                cds_info = v;
-            }
-            break;
-        }
-    }
     for attr in description.split(';') {
         let attr = attr.trim();
         if let Some(v) = attr.strip_prefix(&format!("{biotype_str}=")) {
@@ -96,7 +89,7 @@ fn parse_cbio_fasta_header(description: &str, biotype_str: &str) -> (Vec<i64>, S
             gene_name = v.to_string();
         }
     }
-    (cds_info, biotype, gene_name)
+    Ok((cds_info, biotype, gene_name))
 }
 
 fn get_value_per_sample(
@@ -298,7 +291,7 @@ pub fn run(args: CbioportalToProteindbArgs) -> Result<()> {
         if seq_dic.contains_key(&tid) {
             continue;
         }
-        let (cds, biotype, gene_name) = parse_cbio_fasta_header(&record.description, &biotype_str);
+        let (cds, biotype, gene_name) = parse_cbio_fasta_header(&record.description, &biotype_str)?;
         if !gene_name.is_empty() && cds.len() >= 2 {
             gene_tids_raw
                 .entry(gene_name)
@@ -314,6 +307,31 @@ pub fn run(args: CbioportalToProteindbArgs) -> Result<()> {
             },
         );
     }
+    let graph_reference_md5 = if graph_out.is_some() {
+        let mut proteins: Vec<String> = Vec::new();
+        for entry in seq_dic.values() {
+            if entry.cds.len() >= 2 {
+                let coding = slice_py(&entry.seq, entry.cds[0] - 1, entry.cds[1]);
+                let (ref_orfs, _) =
+                    pgatk_core::variant::get_orfs_vcf(&coding, &coding, translation_table, 1)?;
+                proteins.extend(ref_orfs);
+            } else {
+                let (ref_orfs, _) = pgatk_core::variant::get_orfs_vcf(
+                    &entry.seq,
+                    &entry.seq,
+                    translation_table,
+                    3,
+                )?;
+                proteins.extend(ref_orfs);
+            }
+        }
+        Some(pgatk_graph::reference_proteome_md5(
+            proteins.iter().map(|s| s.as_bytes()),
+        ))
+    } else {
+        None
+    };
+
     let mut gene_tids: HashMap<String, Vec<String>> = HashMap::new();
     for (gene, mut tids) in gene_tids_raw {
         tids.sort_by(|a, b| b.cmp(a));
@@ -922,7 +940,7 @@ pub fn run(args: CbioportalToProteindbArgs) -> Result<()> {
         let metadata = GraphMetadata {
             schema_version: SCHEMA_VERSION,
             pgatk_version: env!("CARGO_PKG_VERSION").to_string(),
-            reference_proteome_md5: String::new(),
+            reference_proteome_md5: graph_reference_md5.unwrap_or_default(),
             assembly: None,
             annotation_release: None,
             settings: serde_json::json!({

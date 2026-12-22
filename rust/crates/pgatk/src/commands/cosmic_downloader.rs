@@ -65,9 +65,6 @@ pub fn run(args: CosmicDownloaderArgs) -> Result<()> {
     if let Some(v) = args.username {
         pipeline.insert("cosmic_user".to_string(), Value::from(v));
     }
-    if let Some(v) = args.password {
-        pipeline.insert("cosmic_password".to_string(), Value::from(v));
-    }
     if !args.products.is_empty() {
         pipeline.insert(
             "products".to_string(),
@@ -96,9 +93,32 @@ pub fn run(args: CosmicDownloaderArgs) -> Result<()> {
     .unwrap_or_else(|| "api/mono/products/v1/downloads/scripted".to_string());
     let bucket = as_string(&cfg_value(&params, "bucket", Value::from("downloads")))
         .unwrap_or_else(|| "downloads".to_string());
-    let user = as_string(&cfg_value(&params, "cosmic_user", Value::from(""))).unwrap_or_default();
-    let password =
-        as_string(&cfg_value(&params, "cosmic_password", Value::from(""))).unwrap_or_default();
+    let user = as_string(&cfg_value(&params, "cosmic_user", Value::from("")))
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("COSMIC_USER")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .unwrap_or_default();
+    let configured_password = as_string(&cfg_value(&params, "cosmic_password", Value::from("")))
+        .filter(|v| !v.is_empty())
+        .unwrap_or_default();
+    let mut password = std::env::var("COSMIC_PASSWORD")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or(configured_password);
+    if password.is_empty()
+        && !user.is_empty()
+        && std::io::IsTerminal::is_terminal(&std::io::stdin())
+    {
+        use std::io::Write as _;
+        eprint!("COSMIC password for {user}: ");
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        password = line.trim_end_matches(['\r', '\n']).to_string();
+    }
     let mut products = products_from(&cfg_value(&params, "products", Value::Null));
     if products.is_empty() {
         products = DEFAULT_PRODUCTS.iter().map(|s| s.to_string()).collect();
@@ -148,6 +168,22 @@ fn redact_url(url: &str) -> &str {
 }
 
 fn download_file(api_url: &str, local_file: &str, token: &str) -> Result<()> {
+    let mut last_error = None;
+    for attempt in 0..3u64 {
+        match download_file_once(api_url, local_file, token) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_error = Some(err);
+                if attempt + 1 < 3 {
+                    std::thread::sleep(Duration::from_millis(100 * (1u64 << attempt)));
+                }
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow!("COSMIC download failed")))
+}
+
+fn download_file_once(api_url: &str, local_file: &str, token: &str) -> Result<()> {
     let response = crate::commands::http::api_agent()
         .get(api_url)
         .timeout(Duration::from_secs(30))

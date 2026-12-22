@@ -57,10 +57,29 @@ pub fn check_overlap(
     false
 }
 
+/// GTF frame (0, 1 or 2) of the 5'-most CDS feature.
+///
+/// A non-zero frame marks a 5'-incomplete CDS (for example Ensembl `cds_start_NF`
+/// transcripts). `gffread` omits those leading bases from the `CDS=` header, so
+/// variant coordinates must include, then strip, the partial codon.
+pub fn five_prime_cds_phase(features_info: &[FeatureRegion], strand: &str) -> i64 {
+    let cds = features_info.iter().filter(|f| f.featuretype == "CDS");
+    let first = if strand == "-" {
+        cds.max_by_key(|f| f.end)
+    } else {
+        cds.min_by_key(|f| f.start)
+    };
+    match first {
+        Some(f) if matches!(f.phase, 1 | 2) => f.phase,
+        _ => 0,
+    }
+}
+
 /// `get_altseq`: apply a variant allele to a transcript sequence.
 ///
 /// Returns `(coding_ref_seq, coding_alt_seq)`. An empty alt sequence means
-/// the variant did not fall inside any feature.
+/// the variant did not fall inside any feature or only changes the
+/// untranslated 5' partial codon of a 5'-incomplete CDS.
 pub fn get_altseq(
     ref_seq: &[u8],
     ref_allele: &[u8],
@@ -87,43 +106,59 @@ pub fn get_altseq(
         var_allele = complement_seq(&var_allele);
     }
 
-    let phase = if strand == "-" && cds_info.len() == 2 {
-        let n = ref_seq.len() as i64;
-        let start = n - stop_coding_index;
-        ref_seq = py_slice(&ref_seq, start, n - start_coding_index);
-        0
-    } else if strand == "-" {
-        0
-    } else if cds_info.len() == 2 {
-        let phase = features_info.first().map(|f| f.phase).unwrap_or(0);
-        ref_seq = py_slice(&ref_seq, start_coding_index, stop_coding_index);
-        phase
+    // gffread leaves the leading partial codon of a 5'-incomplete CDS out of
+    // the CDS= range, but the genomic CDS features still start at it. Keep
+    // those `phase` bases while applying the edit, then drop them from the
+    // transcript 5' end. The reading frame is anchored upstream, so the first
+    // full codon starts `phase` bases into the edited sequence, also after an
+    // indel.
+    let mut phase = if cds_info.len() == 2 {
+        five_prime_cds_phase(features_info, strand)
     } else {
-        ref_seq = py_slice(&ref_seq, start_coding_index, stop_coding_index);
         0
     };
+    phase = phase.min(start_coding_index.max(0));
+    if strand == "-" && cds_info.len() == 2 {
+        let n = ref_seq.len() as i64;
+        ref_seq = py_slice(
+            &ref_seq,
+            n - stop_coding_index,
+            n - start_coding_index + phase,
+        );
+    } else {
+        ref_seq = py_slice(&ref_seq, start_coding_index - phase, stop_coding_index);
+    }
 
     let mut nc_index: i64 = 0;
     for feature in features_info {
         if var_pos >= feature.start && var_pos <= feature.end {
-            let var_index_in_cds = if strand == "-" {
-                nc_index + (var_pos - feature.start)
-            } else {
-                nc_index + (var_pos - feature.start) - phase
-            };
-            // A variant in the 5' partial codon precedes the translated
-            // sequence, and a variant past the CDS end has no translated
-            // codon. Python's slicing wrapped negative indexes into the
-            // sequence, so both out-of-range cases report no alternate
-            // protein. Restore the input strand orientation on minus-strand
-            // transcripts before returning.
+            let var_index_in_cds = nc_index + (var_pos - feature.start);
+            let var_end_genomic = var_pos + ref_allele.len() as i64 - 1;
+            // A variant that runs past the 5' end of a 5'-incomplete CDS
+            // removes bases upstream of the transcript model; the reading
+            // frame of what remains is unknown, so emit no guess.
+            if phase != 0 && strand == "-" {
+                let max_end = features_info
+                    .iter()
+                    .map(|f| f.end)
+                    .max()
+                    .unwrap_or(feature.end);
+                if var_end_genomic > max_end {
+                    ref_seq.reverse();
+                    let skip = (phase as usize).min(ref_seq.len());
+                    return (ref_seq[skip..].to_vec(), Vec::new());
+                }
+            }
+            // A variant past the CDS end has no translated codon. Python's
+            // slicing wrapped negative indexes into the sequence, so report
+            // no alternate protein. Restore the input strand orientation on
+            // minus-strand transcripts before returning.
             if var_index_in_cds < 0 || var_index_in_cds >= ref_seq.len() as i64 {
                 if strand == "-" {
                     ref_seq.reverse();
                 }
                 return (ref_seq, Vec::new());
             }
-            let var_end_genomic = var_pos + ref_allele.len() as i64 - 1;
             let exonic_ref_len = var_end_genomic.min(feature.end) - var_pos + 1;
             let c = exonic_ref_len.max(0);
             let intronic_ref_len = ref_allele.len() as i64 - c;
@@ -141,6 +176,15 @@ pub fn get_altseq(
                 ref_seq.reverse();
                 alt_seq.reverse();
             }
+            if phase != 0 {
+                let skip = (phase as usize).min(ref_seq.len());
+                ref_seq = ref_seq[skip..].to_vec();
+                let alt_skip = (phase as usize).min(alt_seq.len());
+                alt_seq = alt_seq[alt_skip..].to_vec();
+                if alt_seq == ref_seq {
+                    return (ref_seq, Vec::new());
+                }
+            }
             return (ref_seq, alt_seq);
         }
         nc_index += feature.end - feature.start + 1;
@@ -149,7 +193,58 @@ pub fn get_altseq(
     if strand == "-" {
         ref_seq.reverse();
     }
+    if phase != 0 {
+        let skip = (phase as usize).min(ref_seq.len());
+        ref_seq = ref_seq[skip..].to_vec();
+    }
     (ref_seq, Vec::new())
+}
+
+/// Reference coding sequence that `get_altseq` would use for a transcript.
+///
+/// This mirrors the reference-slicing path of [`get_altseq`] without applying
+/// a variant and is used to hash the complete reference proteome for graph
+/// metadata.
+pub fn reference_cds_seq(
+    ref_seq: &[u8],
+    strand: &str,
+    features_info: &[FeatureRegion],
+    cds_info: &[i64],
+) -> Vec<u8> {
+    let mut ref_seq = ref_seq.to_vec();
+    let (start_coding_index, stop_coding_index) = if cds_info.len() == 2 {
+        (cds_info[0] - 1, cds_info[1])
+    } else {
+        let total_len: i64 = features_info.iter().map(|x| x.end - x.start + 1).sum();
+        (0, total_len)
+    };
+    if strand == "-" {
+        ref_seq.reverse();
+    }
+    let mut phase = if cds_info.len() == 2 {
+        five_prime_cds_phase(features_info, strand)
+    } else {
+        0
+    };
+    phase = phase.min(start_coding_index.max(0));
+    if strand == "-" && cds_info.len() == 2 {
+        let n = ref_seq.len() as i64;
+        ref_seq = py_slice(
+            &ref_seq,
+            n - stop_coding_index,
+            n - start_coding_index + phase,
+        );
+    } else {
+        ref_seq = py_slice(&ref_seq, start_coding_index - phase, stop_coding_index);
+    }
+    if strand == "-" {
+        ref_seq.reverse();
+    }
+    if phase != 0 {
+        let skip = (phase as usize).min(ref_seq.len());
+        ref_seq = ref_seq[skip..].to_vec();
+    }
+    ref_seq
 }
 
 /// `get_orfs_vcf`: translate frames 0..num_orfs of both sequences.
@@ -241,6 +336,87 @@ mod tests {
         let (r, a) = get_altseq(b"ATGCATGCAT", b"A", b"C", 10, "-", &f, &[]);
         assert_eq!(r, b"ATGCATGCAT");
         assert_eq!(a, b"ATGCATGCAG");
+    }
+
+    fn named_feature(start: i64, end: i64, kind: &str, phase: i64) -> FeatureRegion {
+        FeatureRegion {
+            start,
+            end,
+            featuretype: kind.to_string(),
+            phase,
+        }
+    }
+
+    #[test]
+    fn five_prime_incomplete_cds_variants() {
+        let transcript = b"CGTGGAAATAA";
+        let cds = [3, 11];
+        let features_plus = [
+            named_feature(100, 104, "CDS", 2),
+            named_feature(200, 202, "CDS", 0),
+            named_feature(203, 205, "stop_codon", 0),
+        ];
+        let (r, a) = get_altseq(transcript, b"T", b"C", 102, "+", &features_plus, &cds);
+        assert_eq!(r, b"TGGAAATAA");
+        assert_eq!(a, b"CGGAAATAA");
+        let (_, a_orfs) = get_orfs_vcf(&a, &a, 1, 1).unwrap();
+        assert_eq!(a_orfs, vec!["RK*"]);
+
+        let (r, a) = get_altseq(transcript, b"C", b"A", 100, "+", &features_plus, &cds);
+        assert_eq!(r, b"TGGAAATAA");
+        assert!(a.is_empty());
+
+        let (r, a) = get_altseq(transcript, b"CGT", b"C", 100, "+", &features_plus, &cds);
+        assert_eq!(r, b"TGGAAATAA");
+        assert_eq!(a, b"GAAATAA");
+
+        let features_minus = [
+            named_feature(100, 102, "stop_codon", 0),
+            named_feature(103, 105, "CDS", 0),
+            named_feature(200, 204, "CDS", 2),
+        ];
+        let (r, a) = get_altseq(transcript, b"A", b"G", 202, "-", &features_minus, &cds);
+        assert_eq!(r, b"TGGAAATAA");
+        assert_eq!(a, b"CGGAAATAA");
+
+        let (r, a) = get_altseq(transcript, b"C", b"T", 204, "-", &features_minus, &cds);
+        assert_eq!(r, b"TGGAAATAA");
+        assert!(a.is_empty());
+
+        let (r, a) = get_altseq(transcript, b"CACG", b"C", 201, "-", &features_minus, &cds);
+        assert_eq!(r, b"TGGAAATAA");
+        assert_eq!(a, b"AAATAA");
+        let (_, a_orfs) = get_orfs_vcf(&a, &a, 1, 1).unwrap();
+        assert_eq!(a_orfs, vec!["K*"]);
+
+        let (r, a) = get_altseq(transcript, b"ACGTT", b"A", 202, "-", &features_minus, &cds);
+        assert_eq!(r, b"TGGAAATAA");
+        assert!(a.is_empty());
+
+        let complete = b"TGGAAATAA";
+        let features_complete = [
+            named_feature(100, 102, "stop_codon", 0),
+            named_feature(103, 105, "CDS", 0),
+            named_feature(200, 202, "CDS", 0),
+        ];
+        let (_, a) = get_altseq(
+            complete,
+            b"ACATT",
+            b"A",
+            200,
+            "-",
+            &features_complete,
+            &[1, 9],
+        );
+        assert!(!a.is_empty());
+
+        let features_zero = [
+            named_feature(100, 102, "CDS", 0),
+            named_feature(200, 202, "CDS", 0),
+            named_feature(203, 205, "stop_codon", 0),
+        ];
+        let (_, a) = get_altseq(complete, b"T", b"C", 100, "+", &features_zero, &[1, 9]);
+        assert_eq!(a, b"CGGAAATAA");
     }
 
     #[test]

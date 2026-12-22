@@ -27,8 +27,29 @@
   returning a reversed reference sequence.
 - cBioPortal study matching is exact (including `all`) and
   `-th/--multithreading` downloads studies in parallel.
-- `export-fasta` limits combinations per protein, writes atomically, and warns
-  when `--max-alterations` is capped at 8.
+- `export-fasta` limits combinations per protein (warning and truncation
+  instead of aborting), restricts combinations to a 50-aa peptide window,
+  reconstructs sequences on export, and writes atomically; the graph directory
+  itself is published atomically with compressed, sorted Parquet tables and
+  schema-version footer metadata.
+- Graph alteration ids use the source-independent accession plus sequence MD5;
+  COSMIC retains many-to-one origins; VCF records phased calls without `PS`
+  under record-local phase sets; graph metadata records the full reference
+  proteome MD5 plus inferred assembly/annotation release.
+- Five-prime incomplete CDS VCF/ClinVar indels (issue #109) now retain and strip
+  the partial-codon phase consistently on both strands.
+- `blast_get_position` reads `-c/--config_file` and orders NaN USI values
+  safely; malformed `CDS=` headers are rejected and non-IUPAC cancer-genome
+  insertions skip the record instead of aborting.
+- Downloaders verify Ensembl `CHECKSUMS` and NCBI MD5 checksums, retry with
+  backoff, remove `.part` files on failure, and no longer silently rewrite
+  arbitrary `ftp://` URLs. COSMIC credentials can come from `COSMIC_USER` /
+  `COSMIC_PASSWORD` or an interactive prompt, and redirects strip auth headers.
+- CI pins Rust 1.88 (MSRV tested explicitly), release artifacts include SHA-256
+  checksums and tag/version validation, and the Docker image builds for amd64
+  and arm64. Added the README Python-to-Rust migration table and final Python
+  bridge source under `compat/py-pgatk`; removed Python lint configs and
+  sanitized the human-scale benchmark report.
 - Added GitHub release workflow for Linux and macOS (x86_64 and arm64)
   binaries.
 

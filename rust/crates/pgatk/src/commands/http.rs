@@ -18,6 +18,9 @@ fn configured_agent() -> ureq::Agent {
         .timeout_connect(CONNECT_TIMEOUT)
         .timeout_read(IO_TIMEOUT)
         .timeout_write(IO_TIMEOUT)
+        // Never forward Authorization/Cookie headers to a redirect target,
+        // including cross-host redirects from API endpoints.
+        .redirect_auth_headers(ureq::RedirectAuthHeaders::Never)
         .build()
 }
 

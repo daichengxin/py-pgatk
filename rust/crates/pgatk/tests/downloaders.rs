@@ -12,6 +12,13 @@ use predicates::prelude::*;
 use support::{Request, Response, TestServer};
 use tempfile::tempdir;
 
+fn md5_hex(data: &[u8]) -> String {
+    use md5::{Digest, Md5};
+    let mut hasher = Md5::new();
+    hasher.update(data);
+    hex::encode(hasher.finalize())
+}
+
 fn repo_path(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
@@ -663,4 +670,164 @@ fn cbioportal_multithreading_flag_runs_studies_in_parallel() {
         "expected parallel study downloads, max concurrent was {}",
         server.max_concurrent()
     );
+}
+
+#[test]
+fn ncbi_checksum_mismatch_fails_and_cleans_partial_file() {
+    let fna = b"refseq-genomic-fna".to_vec();
+    let gff = b"refseq-genomic-gff".to_vec();
+    let report = b"refseq-assembly-report".to_vec();
+    let vcf = b"clinvar-vcf".to_vec();
+    let tbi = b"clinvar-tbi".to_vec();
+    let fna_s = fna.clone();
+    let gff_s = gff.clone();
+    let report_s = report.clone();
+    let vcf_s = vcf.clone();
+    let tbi_s = tbi.clone();
+    let checksums = format!(
+        "{}  GRCh38_latest_genomic.fna.gz\n{}  GRCh38_latest_genomic.gff.gz\n{}  GRCh38_latest_assembly_report.txt\n",
+        "0".repeat(32),
+        md5_hex(&gff),
+        md5_hex(&report)
+    );
+    let server = TestServer::start(move |req: &Request| match req.target.as_str() {
+        "/refseq/GRCh38_latest_genomic.fna.gz" => Response::ok_bytes(fna_s.clone()),
+        "/refseq/GRCh38_latest_genomic.gff.gz" => Response::ok_bytes(gff_s.clone()),
+        "/refseq/GRCh38_latest_assembly_report.txt" => Response::ok_bytes(report_s.clone()),
+        "/refseq/md5checksums.txt" => Response::ok_bytes(checksums.clone().into_bytes()),
+        "/clinvar/clinvar.vcf.gz" => Response::ok_bytes(vcf_s.clone()),
+        "/clinvar/clinvar.vcf.gz.tbi" => Response::ok_bytes(tbi_s.clone()),
+        _ => Response::status(404, "missing"),
+    });
+    let dir = tempdir().unwrap();
+    let out = dir.path().join("out");
+    let config = write_file(
+        dir.path(),
+        "ncbi.yaml",
+        &format!(
+            "clinvar_translation:\n  ncbi_refseq_ftp: {}/refseq/\n  clinvar_ftp: {}/clinvar/\n",
+            server.url(),
+            server.url()
+        ),
+    );
+    let assert = pgatk()
+        .args([
+            "ncbi-downloader",
+            "--config_file",
+            config.to_str().unwrap(),
+            "--output-dir",
+            out.to_str().unwrap(),
+        ])
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&assert.get_output().stderr).into_owned();
+    assert!(
+        stderr.contains("failed to download 1 of 5 NCBI file(s)"),
+        "{stderr}"
+    );
+    assert!(!out.join("GRCh38_latest_genomic.fna.gz").exists());
+    assert!(!out.join("GRCh38_latest_genomic.fna.gz.part").exists());
+    assert_eq!(
+        fs::read(out.join("GRCh38_latest_genomic.gff.gz")).unwrap(),
+        gff
+    );
+    assert_eq!(fs::read(out.join("clinvar.vcf.gz")).unwrap(), vcf);
+}
+
+#[test]
+fn ensembl_checksum_is_verified() {
+    let gtf = b"ensembl-gtf-bytes".to_vec();
+    let checksums = format!("{}  Homo_sapiens.GRCh38.116.gtf.gz\n", md5_hex(&gtf));
+    let gtf_s = gtf.clone();
+    let checksums_s = checksums.clone();
+    let server = TestServer::start(move |req: &Request| {
+        match req.target.as_str() {
+        "/info/species" => Response::ok_json(
+            "{\"species\":[{\"name\":\"homo_sapiens\",\"assembly\":\"GRCh38\",\"release\":116,\"taxon_id\":\"9606\",\"common_name\":\"Human\"}]}",
+        ),
+        "/pub/release-116/gtf/homo_sapiens/CHECKSUMS" => {
+            Response::ok_bytes(checksums_s.clone().into_bytes())
+        }
+        "/pub/release-116/gtf/homo_sapiens/Homo_sapiens.GRCh38.116.gtf.gz" => {
+            Response::ok_bytes(gtf_s.clone())
+        }
+        _ => Response::status(404, "missing"),
+    }
+    });
+    let dir = tempdir().unwrap();
+    let out = dir.path().join("out");
+    let config = write_file(
+        dir.path(),
+        "ensembl.yaml",
+        &format!(
+            "ensembl_data_downloader:\n  output_directory: {}\n  ensembl_base_url: {}/pub\n  ensembl_api:\n    server: {}\n    species: /info/species\n",
+            out.display(),
+            server.url(),
+            server.url()
+        ),
+    );
+    pgatk()
+        .args([
+            "ensembl-downloader",
+            "--config_file",
+            config.to_str().unwrap(),
+            "--ensembl_name",
+            "homo_sapiens",
+            "--skip_protein",
+            "--skip_cds",
+            "--skip_cdna",
+            "--skip_ncrna",
+            "--skip_dna",
+            "--skip_vcf",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read(out.join("Homo_sapiens.GRCh38.116.gtf.gz")).unwrap(),
+        gtf
+    );
+}
+
+#[test]
+fn non_ensembl_ftp_url_is_rejected_instead_of_rewritten() {
+    let dir = tempdir().unwrap();
+    let out = dir.path().join("out");
+    let assert = pgatk()
+        .args([
+            "gencode-downloader",
+            "--release",
+            "44",
+            "--output-dir",
+            out.to_str().unwrap(),
+        ])
+        .env(
+            "PGATK_GENCODE_BASE",
+            "ftp://example.invalid/release_{release}",
+        )
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&assert.get_output().stderr).into_owned();
+    assert!(stderr.contains("FTP URL is not supported"), "{stderr}");
+}
+
+#[test]
+fn authorization_header_is_not_forwarded_on_redirect() {
+    let target = TestServer::start(|_req: &Request| Response::ok_bytes(b"ok".to_vec()));
+    let target_url = target.url();
+    let redirector = TestServer::start(move |req: &Request| {
+        if req.target == "/start" {
+            Response::status(302, "").with_header("Location", format!("{target_url}/landing"))
+        } else {
+            Response::status(404, "missing")
+        }
+    });
+    let response = pgatk::commands::http::api_agent()
+        .get(&format!("{}/start", redirector.url()))
+        .set("Authorization", "Basic c2VjcmV0")
+        .call()
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let requests = target.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(!requests[0].headers.contains_key("authorization"));
 }

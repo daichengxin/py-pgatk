@@ -129,8 +129,31 @@ pub fn digit_runs(text: &str) -> Vec<i64> {
     out
 }
 
-fn translate1(seq: &[u8]) -> Result<String> {
-    Ok(translate(seq, 1, false)?)
+fn is_iupac_dna(text: &str) -> bool {
+    text.chars().all(|c| {
+        matches!(
+            c.to_ascii_uppercase(),
+            'A' | 'C'
+                | 'G'
+                | 'T'
+                | 'U'
+                | 'R'
+                | 'Y'
+                | 'S'
+                | 'W'
+                | 'K'
+                | 'M'
+                | 'B'
+                | 'D'
+                | 'H'
+                | 'V'
+                | 'N'
+        )
+    })
+}
+
+fn translate1(seq: &[u8]) -> Option<String> {
+    translate(seq, 1, false).ok()
 }
 
 /// Port of `CancerGenomesService.get_mut_pro_seq`.
@@ -170,7 +193,7 @@ pub fn get_mut_pro_seq(
             {
                 let mut mutated = seq.to_vec();
                 mutated[index as usize] = mut_dna.as_bytes()[0];
-                return Ok(Some(translate1(&mutated)?));
+                return Ok(Some(translate1(&mutated).unwrap_or_default()));
             }
             return Ok(None);
         } else if dna_mut.contains("delins") {
@@ -188,7 +211,7 @@ pub fn get_mut_pro_seq(
             if has_intronic_or_utr {
                 return Ok(Some(String::new()));
             }
-            if !insert_dna.chars().all(|c| c.is_alphabetic()) {
+            if !is_iupac_dna(&insert_dna) {
                 return Ok(Some(String::new()));
             }
             if positions.len() >= 2 {
@@ -197,23 +220,23 @@ pub fn get_mut_pro_seq(
                 let mut mutated = slice_py(seq, 0, start);
                 mutated.extend_from_slice(insert_dna.as_bytes());
                 mutated.extend_from_slice(&slice_py(seq, end, seq.len() as i64));
-                return Ok(Some(translate1(&mutated)?));
+                return Ok(Some(translate1(&mutated).unwrap_or_default()));
             } else if positions.len() == 1 {
                 let idx = positions[0] - 1;
                 let mut mutated = slice_py(seq, 0, idx);
                 mutated.extend_from_slice(insert_dna.as_bytes());
                 mutated.extend_from_slice(&slice_py(seq, idx + 1, seq.len() as i64));
-                return Ok(Some(translate1(&mutated)?));
+                return Ok(Some(translate1(&mutated).unwrap_or_default()));
             }
         } else if dna_mut.contains("ins") {
             if let Some(i) = dna_mut.find("ins") {
                 let insert_dna = &dna_mut[i + 3..];
-                if insert_dna.chars().all(|c| c.is_alphabetic()) && !positions.is_empty() {
+                if is_iupac_dna(insert_dna) && !positions.is_empty() {
                     let idx = positions[0];
                     let mut mutated = slice_py(seq, 0, idx);
                     mutated.extend_from_slice(insert_dna.as_bytes());
                     mutated.extend_from_slice(&slice_py(seq, idx, seq.len() as i64));
-                    return Ok(Some(translate1(&mutated)?));
+                    return Ok(Some(translate1(&mutated).unwrap_or_default()));
                 }
             }
         } else if dna_mut.contains("dup") {
@@ -224,14 +247,14 @@ pub fn get_mut_pro_seq(
                 let mut mutated = slice_py(seq, 0, end);
                 mutated.extend_from_slice(&dup_seq);
                 mutated.extend_from_slice(&slice_py(seq, end, seq.len() as i64));
-                return Ok(Some(translate1(&mutated)?));
+                return Ok(Some(translate1(&mutated).unwrap_or_default()));
             } else if positions.len() == 1 {
                 let pos = positions[0];
                 let dup_seq = slice_py(seq, pos - 1, pos);
                 let mut mutated = slice_py(seq, 0, pos);
                 mutated.extend_from_slice(&dup_seq);
                 mutated.extend_from_slice(&slice_py(seq, pos, seq.len() as i64));
-                return Ok(Some(translate1(&mutated)?));
+                return Ok(Some(translate1(&mutated).unwrap_or_default()));
             }
         } else if dna_mut.contains("del") {
             if positions.len() == 2 {
@@ -239,12 +262,12 @@ pub fn get_mut_pro_seq(
                 let end = positions[1];
                 let mut mutated = slice_py(seq, 0, start);
                 mutated.extend_from_slice(&slice_py(seq, end, seq.len() as i64));
-                return Ok(Some(translate1(&mutated)?));
+                return Ok(Some(translate1(&mutated).unwrap_or_default()));
             } else if positions.len() == 1 {
                 let idx = positions[0] - 1;
                 let mut mutated = slice_py(seq, 0, idx);
                 mutated.extend_from_slice(&slice_py(seq, idx + 1, seq.len() as i64));
-                return Ok(Some(translate1(&mutated)?));
+                return Ok(Some(translate1(&mutated).unwrap_or_default()));
             }
         }
         return Ok(Some(String::new()));
@@ -258,7 +281,9 @@ pub fn get_mut_pro_seq(
         return Ok(Some(String::new()));
     }
     let positions = digit_runs(aa_mut);
-    let protein_seq = translate1(seq)?;
+    let Some(protein_seq) = translate1(seq) else {
+        return Ok(Some(String::new()));
+    };
     let protein = protein_seq.as_bytes();
 
     if mutation_type.contains("Missense") || mutation_type.contains("missense_variant") {
@@ -363,4 +388,32 @@ pub fn get_mut_pro_seq(
         }
     }
     Ok(Some(String::new()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_iupac_insertion_is_skipped_not_fatal() {
+        let mut seq = b"ATG".repeat(100);
+        seq.extend_from_slice(b"ATGGCC");
+        let seq = String::from_utf8(seq).unwrap_or_default();
+        let result = get_mut_pro_seq(
+            Some("c.123_124insX"),
+            Some("p.Val41fs"),
+            "frameshift_variant",
+            seq.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(result, Some(String::new()));
+        let result = get_mut_pro_seq(
+            Some("c.123_124delinsX"),
+            Some("p.Val41fs"),
+            "frameshift_variant",
+            seq.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(result, Some(String::new()));
+    }
 }

@@ -323,6 +323,42 @@ pub fn read_to_string(path: &Path) -> Result<String> {
     Ok(s)
 }
 
+/// Parse a `CDS=start-end` token from a gffread-style FASTA header.
+///
+/// Returns `Ok(None)` when there is no `CDS=` token. A present token must be
+/// exactly two positive integers separated by `-`; malformed values are
+/// rejected instead of silently turning a coding transcript into a 3-frame
+/// translation.
+pub fn parse_cds_range(description: &str) -> anyhow::Result<Option<(i64, i64)>> {
+    let token = description
+        .split_whitespace()
+        .map(|token| token.trim_matches(|c| c == '[' || c == ']'))
+        .find_map(|token| token.strip_prefix("CDS="));
+    let Some(range) = token else {
+        return Ok(None);
+    };
+    parse_cds_range_value(range).map(Some)
+}
+
+pub fn parse_cds_range_value(range: &str) -> anyhow::Result<(i64, i64)> {
+    let parts: Vec<&str> = range.trim().split('-').collect();
+    if parts.len() != 2 {
+        anyhow::bail!("invalid CDS= range '{range}': expected exactly start-end");
+    }
+    let start = parts[0]
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| anyhow::anyhow!("invalid CDS= range '{range}': start is not an integer"))?;
+    let end = parts[1]
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| anyhow::anyhow!("invalid CDS= range '{range}': end is not an integer"))?;
+    if start <= 0 || end < start {
+        anyhow::bail!("invalid CDS= range '{range}': expected 1 <= start <= end");
+    }
+    Ok((start, end))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,6 +366,19 @@ mod tests {
 
     fn parse(text: &str) -> Vec<FastaRecord> {
         read_fasta_from_reader(Cursor::new(text.as_bytes())).unwrap()
+    }
+
+    #[test]
+    fn cds_ranges_require_exactly_two_integers() {
+        assert_eq!(
+            parse_cds_range("id CDS=3-11 gene=G").unwrap(),
+            Some((3, 11))
+        );
+        assert_eq!(parse_cds_range("id desc").unwrap(), None);
+        assert!(parse_cds_range("id CDS=a-b-c").is_err());
+        assert!(parse_cds_range("id CDS=3-x").is_err());
+        assert!(parse_cds_range("id CDS=0-11").is_err());
+        assert!(parse_cds_range("id CDS=12-11").is_err());
     }
 
     #[test]

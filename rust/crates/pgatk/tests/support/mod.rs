@@ -28,6 +28,7 @@ pub struct Response {
     pub body: Vec<u8>,
     pub content_type: &'static str,
     pub delay: Duration,
+    pub headers: Vec<(String, String)>,
 }
 
 impl Response {
@@ -37,6 +38,7 @@ impl Response {
             body: body.into(),
             content_type: "application/octet-stream",
             delay: Duration::ZERO,
+            headers: Vec::new(),
         }
     }
 
@@ -46,6 +48,7 @@ impl Response {
             body: body.into().into_bytes(),
             content_type: "application/json",
             delay: Duration::ZERO,
+            headers: Vec::new(),
         }
     }
 
@@ -55,11 +58,17 @@ impl Response {
             body: body.into().into_bytes(),
             content_type: "text/plain",
             delay: Duration::ZERO,
+            headers: Vec::new(),
         }
     }
 
     pub fn with_delay(mut self, delay: Duration) -> Self {
         self.delay = delay;
+        self
+    }
+
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
         self
     }
 }
@@ -174,12 +183,17 @@ impl TestServer {
                                     503 => "Service Unavailable",
                                     _ => "Status",
                                 };
+                                let mut extra = String::new();
+                                for (name, value) in &response.headers {
+                                    extra.push_str(&format!("{name}: {value}\r\n"));
+                                }
                                 let head = format!(
-                                    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n",
                                     response.status,
                                     reason,
                                     response.content_type,
-                                    response.body.len()
+                                    response.body.len(),
+                                    extra
                                 );
                                 let _ = stream.write_all(head.as_bytes());
                                 let _ = stream.write_all(&response.body);

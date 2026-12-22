@@ -10,7 +10,7 @@ use pgatk_core::logging;
 use serde_yaml::Value;
 
 use crate::cli::EnsemblDownloaderArgs;
-use crate::commands::download::download_file;
+use crate::commands::download::{download_file_verified, fetch_checksum_map};
 
 #[derive(Clone, Debug)]
 struct Species {
@@ -108,6 +108,7 @@ struct Downloader<'a> {
     url_file: Option<std::fs::File>,
     force: bool,
     failed: Vec<String>,
+    checksum_maps: HashMap<String, HashMap<String, String>>,
     _marker: std::marker::PhantomData<&'a ()>,
 }
 
@@ -126,6 +127,17 @@ impl<'a> Downloader<'a> {
         format!("{}/{}", self.output, file)
     }
 
+    fn expected_md5(&mut self, url: &str, file: &str) -> Option<String> {
+        let base = url.rsplit_once('/').map(|(dir, _)| dir.to_string())?;
+        if !self.checksum_maps.contains_key(&base) {
+            let map = fetch_checksum_map(&[format!("{base}/CHECKSUMS")]);
+            self.checksum_maps.insert(base.clone(), map);
+        }
+        self.checksum_maps
+            .get(&base)
+            .and_then(|map| map.get(file).cloned())
+    }
+
     fn fetch_raw(&mut self, url: &str, file: &str) -> Option<String> {
         let path = self.local(file);
         if let Some(url_file) = self.url_file.as_mut() {
@@ -135,7 +147,8 @@ impl<'a> Downloader<'a> {
             }
             return Some(path);
         }
-        download_file(url, &path, file, self.force)
+        let expected = self.expected_md5(url, file);
+        download_file_verified(url, &path, file, self.force, expected.as_deref())
     }
 
     fn fetch(&mut self, url: &str, file: &str) -> Option<String> {
@@ -471,6 +484,7 @@ pub fn run(args: EnsemblDownloaderArgs) -> Result<()> {
         url_file,
         force: args.force,
         failed: Vec::new(),
+        checksum_maps: HashMap::new(),
         _marker: std::marker::PhantomData,
     };
 

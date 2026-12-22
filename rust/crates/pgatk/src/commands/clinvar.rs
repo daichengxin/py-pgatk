@@ -5,7 +5,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use pgatk_core::config::{self, as_bool, as_i64, as_string, comma_list, Params};
-use pgatk_core::fasta::{open_text, read_fasta, FastaRecord};
+use pgatk_core::fasta::{open_text, parse_cds_range, read_fasta, FastaRecord};
 use pgatk_core::gff::{FeatureIndex, FeatureRegion};
 use pgatk_core::logging;
 use pgatk_core::variant::{check_overlap, get_altseq, get_orfs_vcf, write_output};
@@ -519,6 +519,13 @@ pub fn run(args: ClinvarToProteindbArgs) -> Result<()> {
     let mapper = ChromosomeMapper::from_assembly_report(Path::new(&args.assembly_report))?;
     let features = FeatureIndex::from_path(Path::new(&args.gff))?;
     let transcripts = FastaKeyDb::from_path(Path::new(&args.fasta))?;
+    let graph_reference_md5 = if args.graph_out.is_some() {
+        Some(pgatk_graph::reference_proteome_md5(
+            transcripts.records.iter().map(|r| r.sequence.as_slice()),
+        ))
+    } else {
+        None
+    };
     let transcript_id_mapping: HashMap<String, String> = transcripts
         .keys
         .iter()
@@ -672,29 +679,10 @@ pub fn run(args: ClinvarToProteindbArgs) -> Result<()> {
                         }
                     }
 
-                    let mut cds_info: Vec<i64> = Vec::new();
-                    let mut use_cds = false;
-                    let mut orf_count = 3usize;
-                    if rec.description.contains("CDS=") {
-                        if let Some(token) = rec
-                            .description
-                            .split_whitespace()
-                            .map(|p| p.trim_matches(|c| c == '[' || c == ']'))
-                            .find(|p| p.starts_with("CDS="))
-                        {
-                            if let Some(range) = token.split_once('=').map(|(_, v)| v) {
-                                let parsed: Option<Vec<i64>> = range
-                                    .split('-')
-                                    .map(|x| x.trim().parse::<i64>().ok())
-                                    .collect();
-                                if let Some(vals) = parsed {
-                                    cds_info = vals;
-                                    use_cds = true;
-                                    orf_count = num_orfs;
-                                }
-                            }
-                        }
-                    }
+                    let (cds_info, use_cds, orf_count) = match parse_cds_range(&rec.description)? {
+                        Some((start, end)) => (vec![start, end], true, num_orfs),
+                        None => (Vec::new(), false, 3usize),
+                    };
 
                     jobs.push(PairJob {
                         chrom: chrom.clone(),
@@ -815,11 +803,23 @@ pub fn run(args: ClinvarToProteindbArgs) -> Result<()> {
     out.flush()?;
 
     if let (Some(builder), Some(dir)) = (graph, args.graph_out.clone()) {
+        let assembly = std::fs::read_to_string(&args.assembly_report)
+            .ok()
+            .and_then(|text| {
+                text.lines().find_map(|line| {
+                    let line = line.trim();
+                    line.strip_prefix("# Assembly name:")
+                        .or_else(|| line.strip_prefix("# Assembly name"))
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string)
+                })
+            });
         let metadata = GraphMetadata {
             schema_version: SCHEMA_VERSION,
             pgatk_version: env!("CARGO_PKG_VERSION").to_string(),
-            reference_proteome_md5: String::new(),
-            assembly: None,
+            reference_proteome_md5: graph_reference_md5.unwrap_or_default(),
+            assembly,
             annotation_release: None,
             settings: serde_json::json!({
                 "command": "clinvar-to-proteindb",

@@ -91,6 +91,16 @@ fn graph_export_roundtrip_and_carriers() {
     assert_eq!(graph.alterations.len(), 4);
     assert_eq!(graph.samples.len(), 2);
     assert_eq!(graph.carriers.len(), 4);
+    let metadata: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("graph/metadata.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(metadata["assembly"], "GRCh38");
+    assert_eq!(metadata["annotation_release"], "95");
+    assert!(!metadata["reference_proteome_md5"]
+        .as_str()
+        .unwrap()
+        .is_empty());
     assert!(graph.carriers.iter().any(|c| c.sample_id == "S1"
         && c.genotype.as_deref() == Some("0|1")
         && c.phase_set.as_deref() == Some("ps1")
@@ -278,4 +288,145 @@ fn identical_backbones_keep_separate_alterations() {
 
     let text = std::fs::read_to_string(dir.path().join("out.fa")).unwrap();
     assert!(!text.contains("VQEPTIDEK"));
+}
+
+#[test]
+fn cosmic_graph_keeps_many_to_one_origins_and_export_matches_flat_fasta() {
+    let dir = tempdir().unwrap();
+    std::fs::copy(
+        testdata("test_cosmic_mutations.tsv"),
+        dir.path().join("mutations.tsv"),
+    )
+    .unwrap();
+    std::fs::copy(
+        testdata("test_cosmic_genes.fa"),
+        dir.path().join("genes.fa"),
+    )
+    .unwrap();
+    std::fs::copy(
+        testdata("test_cosmic_classification.tsv"),
+        dir.path().join("classification.tsv"),
+    )
+    .unwrap();
+    std::fs::copy(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/cosmic_config.yaml"),
+        dir.path().join("cosmic_config.yaml"),
+    )
+    .unwrap();
+
+    Command::cargo_bin("pgatk")
+        .unwrap()
+        .current_dir(dir.path())
+        .args([
+            "cosmic-to-proteindb",
+            "--config_file",
+            "cosmic_config.yaml",
+            "--input_mutation",
+            "mutations.tsv",
+            "--input_genes",
+            "genes.fa",
+            "--output_db",
+            "cosmic.fa",
+            "--clinical_sample_file",
+            "classification.tsv",
+            "--filter_column",
+            "PRIMARY_SITE",
+            "--split_by_filter_column",
+            "--accepted_values",
+            "all",
+            "--graph-out",
+            "graph",
+        ])
+        .assert()
+        .success();
+
+    Command::cargo_bin("pgatk")
+        .unwrap()
+        .current_dir(dir.path())
+        .args([
+            "export-fasta",
+            "--graph",
+            "graph",
+            "--output",
+            "exported.fa",
+        ])
+        .assert()
+        .success();
+
+    let graph = GraphReader::open(&dir.path().join("graph")).unwrap();
+    let unique_headers: std::collections::HashSet<_> = graph
+        .origins
+        .iter()
+        .map(|o| o.fasta_header.as_str())
+        .collect();
+    assert_eq!(unique_headers.len(), 7);
+    assert_eq!(
+        graph.origins.len(),
+        10,
+        "duplicate source rows must keep origins"
+    );
+    assert!(graph.origins.iter().all(|o| o.record_id.is_some()));
+    assert_eq!(graph.samples.len(), 10);
+    assert_eq!(graph.carriers.len(), 10);
+    assert_eq!(
+        std::fs::read(dir.path().join("cosmic.fa")).unwrap(),
+        std::fs::read(dir.path().join("exported.fa")).unwrap()
+    );
+}
+
+#[test]
+fn synonymous_vcf_variant_is_excluded_from_both_flat_and_graph_export() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("t.fa"), ">T1 CDS=1-9\nATGAAATAA\n").unwrap();
+    std::fs::write(
+        dir.path().join("t.gtf"),
+        "1\ttest\tgene\t1\t9\t.\t+\t.\tgene_id \"G\";\n\
+         1\ttest\ttranscript\t1\t9\t.\t+\t.\tgene_id \"G\"; transcript_id \"T1\";\n\
+         1\ttest\tCDS\t1\t9\t.\t+\t0\tgene_id \"G\"; transcript_id \"T1\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("t.vcf"),
+        "##fileformat=VCFv4.3\n\
+         ##INFO=<ID=CSQ,Number=.,Type=String,Description=\"Format=Allele|Consequence|Feature_type|Feature\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+         1\t3\t.\tA\tG\t.\tPASS\tCSQ=G|missense_variant|mRNA|T1\n",
+    )
+    .unwrap();
+    Command::cargo_bin("pgatk")
+        .unwrap()
+        .current_dir(dir.path())
+        .args([
+            "vcf-to-proteindb",
+            "-f",
+            "t.fa",
+            "-v",
+            "t.vcf",
+            "-g",
+            "t.gtf",
+            "--annotation_field_name",
+            "CSQ",
+            "-o",
+            "out.fa",
+            "--graph-out",
+            "graph",
+        ])
+        .assert()
+        .success();
+    Command::cargo_bin("pgatk")
+        .unwrap()
+        .current_dir(dir.path())
+        .args([
+            "export-fasta",
+            "--graph",
+            "graph",
+            "--output",
+            "exported.fa",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read(dir.path().join("out.fa")).unwrap(),
+        std::fs::read(dir.path().join("exported.fa")).unwrap()
+    );
 }

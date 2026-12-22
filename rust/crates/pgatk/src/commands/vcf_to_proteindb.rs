@@ -4,7 +4,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use anyhow::Result;
-use pgatk_core::fasta::{open_text, FastaReader, FastaRecord};
+use pgatk_core::fasta::{open_text, parse_cds_range, FastaReader, FastaRecord};
 use pgatk_core::gff::{FeatureIndex, FeatureRegion};
 use pgatk_core::logging;
 use pgatk_core::variant::{check_overlap, get_altseq, get_orfs_vcf, write_output};
@@ -265,6 +265,14 @@ pub fn run(args: VcfToProteindbArgs) -> Result<()> {
         Path::new(&args.input_fasta),
         Some(&needed_transcripts),
     )?;
+    let graph_reference_proteome_md5 = if graph_out.is_some() {
+        Some(reference_proteome_md5_vcf(
+            Path::new(&args.input_fasta),
+            translation_table,
+        )?)
+    } else {
+        None
+    };
 
     let mut out = BufWriter::with_capacity(1 << 20, File::create(&output)?);
     let mut stats = Stats::default();
@@ -473,29 +481,11 @@ pub fn run(args: VcfToProteindbArgs) -> Result<()> {
                     }
                 };
 
-                let mut cds_info: Vec<i64> = Vec::new();
-                let mut use_cds = false;
-                let mut num_orfs = 3usize;
-                if rec.description.contains("CDS=") {
-                    if let Some(token) = rec
-                        .description
-                        .split(' ')
-                        .map(|t| t.trim_matches(|c| c == '[' || c == ']'))
-                        .find(|t| t.starts_with("CDS="))
-                    {
-                        if let Some((_, range)) = token.split_once('=') {
-                            let parsed: Option<Vec<i64>> = range
-                                .split('-')
-                                .map(|x| x.trim().parse::<i64>().ok())
-                                .collect();
-                            if let Some(vals) = parsed {
-                                cds_info = vals;
-                                use_cds = true;
-                                num_orfs = 1;
-                            }
-                        }
-                    }
-                }
+                let cds_range = parse_cds_range(&rec.description)?;
+                let (cds_info, use_cds, num_orfs) = match cds_range {
+                    Some((start, end)) => (vec![start, end], true, 1usize),
+                    None => (Vec::new(), false, 3usize),
+                };
 
                 for alt in &alts {
                     let dedup_key = format!("{transcript_id}{}{}", record.ref_allele, alt);
@@ -621,12 +611,14 @@ pub fn run(args: VcfToProteindbArgs) -> Result<()> {
     }
 
     if let (Some(builder), Some(dir)) = (graph, graph_out) {
+        let (assembly, annotation_release) =
+            infer_vcf_metadata(&metadata, Path::new(&args.gene_annotations_gtf));
         let metadata = GraphMetadata {
             schema_version: SCHEMA_VERSION,
             pgatk_version: env!("CARGO_PKG_VERSION").to_string(),
-            reference_proteome_md5: String::new(),
-            assembly: None,
-            annotation_release: None,
+            reference_proteome_md5: graph_reference_proteome_md5.unwrap_or_default(),
+            assembly,
+            annotation_release,
             settings: serde_json::json!({
                 "command": "vcf-to-proteindb",
                 "vcf": args.vcf,
@@ -838,6 +830,126 @@ fn annotate_vcf(
     Ok(out)
 }
 
+fn reference_proteome_md5_vcf(input_fasta: &Path, translation_table: u8) -> Result<String> {
+    let mut proteins: Vec<String> = Vec::new();
+    for record in FastaReader::new(open_text(input_fasta)?) {
+        let record = record?;
+        let (coding, num_orfs) = match parse_cds_range(&record.description)? {
+            Some((start, end)) => {
+                let start = ((start - 1).max(0) as usize).min(record.sequence.len());
+                let end = (end.max(0) as usize).min(record.sequence.len());
+                (
+                    if start < end {
+                        record.sequence[start..end].to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                    1usize,
+                )
+            }
+            None => (record.sequence.clone(), 3usize),
+        };
+        let (ref_orfs, _) = get_orfs_vcf(&coding, &coding, translation_table, num_orfs)?;
+        proteins.extend(ref_orfs);
+    }
+    Ok(pgatk_graph::reference_proteome_md5(
+        proteins.iter().map(|s| s.as_bytes()),
+    ))
+}
+
+fn extract_meta_attr(line: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=");
+    let idx = line.find(&needle)?;
+    let rest = &line[idx + needle.len()..];
+    let value = if let Some(stripped) = rest.strip_prefix('"') {
+        stripped.split('"').next().unwrap_or("")
+    } else if let Some(stripped) = rest.strip_prefix("'") {
+        stripped.split('\'').next().unwrap_or("")
+    } else {
+        rest.split([',', '>', ';', ' '])
+            .next()
+            .unwrap_or("")
+            .trim_matches('"')
+    };
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn infer_vcf_metadata(
+    vcf_metadata: &[String],
+    gtf_path: &Path,
+) -> (Option<String>, Option<String>) {
+    let mut assembly: Option<String> = None;
+    let mut annotation_release: Option<String> = None;
+    for line in vcf_metadata {
+        if line.starts_with("##contig=") {
+            if let Some(value) = extract_meta_attr(line, "assembly") {
+                assembly = Some(value);
+            }
+        }
+        if let Some(reference) = line.strip_prefix("##reference=") {
+            for token in ["GRCh38", "GRCh37", "hg38", "hg19"] {
+                if assembly.is_none() && reference.contains(token) {
+                    assembly = Some(token.to_string());
+                }
+            }
+            if annotation_release.is_none() {
+                if let Some(pos) = reference.find("release-") {
+                    let digits: String = reference[pos + "release-".len()..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect();
+                    if !digits.is_empty() {
+                        annotation_release = Some(digits);
+                    }
+                }
+            }
+        }
+    }
+    if assembly.is_none() || annotation_release.is_none() {
+        if let Ok(reader) = open_text(gtf_path) {
+            use std::io::BufRead;
+            for line in reader.lines().take(200).flatten() {
+                if !line.starts_with('#') {
+                    break;
+                }
+                if let Some(rest) = line.strip_prefix("#!genome-version ") {
+                    let value = rest.trim();
+                    if !value.is_empty() {
+                        assembly = Some(value.to_string());
+                    }
+                } else if let Some(rest) = line.strip_prefix("#!genome-build ") {
+                    if assembly.is_none() {
+                        let value = rest.trim();
+                        let value = value.split('.').next().unwrap_or(value);
+                        if !value.is_empty() {
+                            assembly = Some(value.to_string());
+                        }
+                    }
+                }
+                if line.starts_with("##description:") {
+                    for token in ["GRCh38", "GRCh37", "hg38", "hg19"] {
+                        if assembly.is_none() && line.contains(token) {
+                            assembly = Some(token.to_string());
+                        }
+                    }
+                    if annotation_release.is_none() {
+                        if let Some(pos) = line.find("version ") {
+                            let digits: String = line[pos + "version ".len()..]
+                                .chars()
+                                .take_while(|c| c.is_ascii_digit())
+                                .collect();
+                            if !digits.is_empty() {
+                                annotation_release = Some(digits);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (assembly, annotation_release)
+}
+
 fn add_carriers(builder: &mut GraphBuilder, vcf_path: &Path) -> Result<()> {
     let reader = VcfSampleReader::open(vcf_path)?;
     if reader.sample_names().is_empty() {
@@ -886,6 +998,17 @@ fn add_carriers(builder: &mut GraphBuilder, vcf_path: &Path) -> Result<()> {
                 } else {
                     None
                 };
+                // A phased VCF record without PS is only phased within that
+                // record. Give it a record-local phase-set id so distant loci
+                // without PS are not treated as one haplotype block.
+                let phase_set = match (&sample.phase_set, sample.phased) {
+                    (Some(ps), _) => Some(ps.clone()),
+                    (None, true) => Some(format!(
+                        "vcf:{}:{}:{}",
+                        record.chrom, record.pos, record.ref_allele
+                    )),
+                    (None, false) => None,
+                };
                 if let Some(ids) = index.get(&key) {
                     for alteration_id in ids {
                         // A homozygous alternate call (`1|1`) carries the same
@@ -894,7 +1017,7 @@ fn add_carriers(builder: &mut GraphBuilder, vcf_path: &Path) -> Result<()> {
                         if !seen.insert((
                             alteration_id.clone(),
                             sample.sample_id.clone(),
-                            sample.phase_set.clone(),
+                            phase_set.clone(),
                             haplotype,
                         )) {
                             continue;
@@ -903,7 +1026,7 @@ fn add_carriers(builder: &mut GraphBuilder, vcf_path: &Path) -> Result<()> {
                             alteration_id: alteration_id.clone(),
                             sample_id: sample.sample_id.clone(),
                             genotype: Some(sample.genotype.clone()),
-                            phase_set: sample.phase_set.clone(),
+                            phase_set: phase_set.clone(),
                             haplotype,
                         });
                     }
@@ -1110,7 +1233,35 @@ mod tests {
         assert_eq!(carrier_haplotypes(&reader, &first), vec![Some(0), Some(1)]);
         let combinations = reader.enumerate_combinations(2).unwrap();
         assert_eq!(combinations.len(), 1);
-        assert_eq!(combinations[0].sequence, "VPEPTIDER");
+        assert_eq!(
+            reader.combination_sequence(&combinations[0]).unwrap(),
+            "VPEPTIDER"
+        );
+    }
+
+    #[test]
+    fn phased_calls_without_ps_do_not_combine_distant_loci() {
+        let (dir, mut builder, _) = graph_with_two_edits();
+        let vcf = dir.path().join("samples.vcf");
+        std::fs::write(
+            &vcf,
+            "##fileformat=VCFv4.3\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n\
+             1\t100\trs1\tA\tT\t.\tPASS\t.\tGT\t1|0\n\
+             1\t200\trs2\tC\tG\t.\tPASS\t.\tGT\t0|1\n",
+        )
+        .unwrap();
+        add_carriers(&mut builder, &vcf).unwrap();
+
+        let reader = write_graph(&dir, builder);
+        let phase_sets: std::collections::HashSet<_> = reader
+            .carriers
+            .iter()
+            .filter_map(|c| c.phase_set.clone())
+            .collect();
+        assert_eq!(phase_sets.len(), 2, "record-local phase sets expected");
+        assert!(phase_sets.iter().all(|ps| ps.starts_with("vcf:")));
+        assert!(reader.enumerate_combinations(2).unwrap().is_empty());
     }
 
     #[test]
@@ -1132,7 +1283,10 @@ mod tests {
         assert_eq!(carrier_haplotypes(&reader, &first), vec![Some(1)]);
         let combinations = reader.enumerate_combinations(2).unwrap();
         assert_eq!(combinations.len(), 1);
-        assert_eq!(combinations[0].sequence, "VPEPTIDER");
+        assert_eq!(
+            reader.combination_sequence(&combinations[0]).unwrap(),
+            "VPEPTIDER"
+        );
     }
 
     fn annotated_text(vcf: &Path, gtf: &Path) -> String {

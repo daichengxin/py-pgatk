@@ -85,7 +85,7 @@ sites.parquet         reserved for annotated PTM sites
 metadata.json         schema version, reference md5, settings
 ```
 
-Alteration IDs are content-derived (`protein_id + sequence md5 + start + end +
+Alteration IDs are content-derived (`accession + sequence md5 + start + end +
 ref + alt`), so independent runs merge by union and identical backbones stay
 separate. `export-fasta` reconstructs today's flat FASTA from the graph:
 
@@ -100,11 +100,16 @@ pgatk export-fasta --graph graph --output combined.fa --max-alterations 3
 
 For VCF inputs with `FORMAT`/sample columns, phased genotypes (`|`, `PS`) and
 unphased genotypes are stored in `carriers`; `samples` is filled from the VCF
-sample columns. `export-fasta --max-alterations N` enumerates combinations only
-within the same `(sample, phase_set, haplotype)`, rejecting overlapping edits;
-frameshift/stop-gain/stop-loss alterations terminate the haplotype. The graph
-itself still stores each alteration once and leaves combination policy to the
-consumer.
+sample columns. Phased calls without `PS` get a record-local synthetic phase set
+so distant loci are not treated as one block. `export-fasta --max-alterations N`
+enumerates combinations only within the same `(sample, phase_set, haplotype)`
+and within one 50-aa peptide window, rejecting overlapping edits;
+length-changing-to-the-end or stop-containing frameshift/stop edits terminate
+the haplotype. Per-protein combinations are capped with a warning instead of
+aborting, and combinations store only ids (sequences are rendered on export).
+Parquet tables are compressed, sorted, carry the schema version in footer
+metadata, and the graph directory is published atomically. The graph itself
+still stores each alteration once and leaves combination policy to the consumer.
 
 ## Layout
 

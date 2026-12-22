@@ -224,12 +224,9 @@ pub struct CosmicDownloaderArgs {
     /// Directory where the downloaded files are written.
     #[arg(short = 'o', long = "output_directory", alias = "output-directory")]
     pub output_directory: Option<String>,
-    /// COSMIC account email.
+    /// COSMIC account email (or set COSMIC_USER).
     #[arg(short = 'u', long = "username")]
     pub username: Option<String>,
-    /// COSMIC account password.
-    #[arg(short = 'p', long = "password")]
-    pub password: Option<String>,
     /// COSMIC product names to download (repeatable).
     #[arg(short = 'P', long = "products", action = clap::ArgAction::Append)]
     pub products: Vec<String>,
@@ -520,14 +517,13 @@ pub struct BlastGetPositionArgs {
         required = true
     )]
     pub output_psm: String,
-    /// Reference protein FASTA.
+    /// Reference protein FASTA (required unless supplied by the config file).
     #[arg(
         short = 'r',
         long = "input_reference_database",
-        alias = "input-reference-database",
-        required = true
+        alias = "input-reference-database"
     )]
-    pub input_reference_database: String,
+    pub input_reference_database: Option<String>,
     /// Number of worker processes.
     #[arg(
         short = 'n',

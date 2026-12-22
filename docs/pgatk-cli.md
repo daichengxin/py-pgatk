@@ -121,8 +121,7 @@ $ pgatk cosmic-downloader -h
 Usage: pgatk cosmic-downloader [OPTIONS]
 
   Required parameters:
-    -u, --username TEXT          Username for cosmic database
-    -p, --password TEXT          Password for cosmic database
+    -u, --username TEXT          Username for cosmic database (or set COSMIC_USER)
 
   Optional parameters:
     -c, --config_file TEXT       Configuration file for the COSMIC data downloader pipeline
@@ -133,14 +132,14 @@ Usage: pgatk cosmic-downloader [OPTIONS]
 ```
 
 !!! note
-    In order to be able to download COSMIC data, the user should provide a user and password. Please first register in the [COSMIC database](https://cancer.sanger.ac.uk/cosmic/register).
+    In order to be able to download COSMIC data, the user should provide a user and password. Please first register in the [COSMIC database](https://cancer.sanger.ac.uk/cosmic/register). Set the password through the `COSMIC_PASSWORD` environment variable (preferred), the config file, or the interactive prompt; the password is not accepted on the command line.
 
 #### Examples
 
 - Download `CosmicMutantExport.tsv.gz` and `All_COSMIC_Genes.fasta.gz`:
 
     ```bash
-    pgatk cosmic-downloader -u userName -p passWord -c config/cosmic_config.yaml -o cosmic_files
+    COSMIC_PASSWORD=passWord pgatk cosmic-downloader -u userName -c config/cosmic_config.yaml -o cosmic_files
     ```
 
 ### Downloading cBioPortal Data

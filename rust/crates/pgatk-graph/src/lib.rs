@@ -15,7 +15,7 @@
 //! Coordinates in `alterations` are 0-based half-open on the reference
 //! protein. Identifiers are content-derived so independent runs merge by union.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -31,6 +31,9 @@ use indexmap::IndexMap;
 use md5::{Digest, Md5};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
+use parquet::basic::Compression;
+use parquet::file::metadata::KeyValue;
+use parquet::file::properties::WriterProperties;
 use serde::{Deserialize, Serialize};
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -39,10 +42,40 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// when the caller asks for `--max-alterations 8`.
 const MAX_COMBINATIONS_PER_PROTEIN: usize = 100_000;
 
+/// Only combine alterations whose start coordinates fall within one typical
+/// tryptic peptide length (50 aa). This keeps combinations local and prevents
+/// distant edits on the same haplotype from producing artificial proteins.
+const MAX_COMBINATION_SPAN_AA: u32 = 50;
+
+/// Key stored in every Parquet file's footer metadata.
+pub const PARQUET_SCHEMA_VERSION_KEY: &str = "pgatk.schema_version";
+
 fn md5_hex(text: &str) -> String {
+    md5_hex_bytes(text.as_bytes())
+}
+
+fn md5_hex_bytes(text: &[u8]) -> String {
     let mut hasher = Md5::new();
-    hasher.update(text.as_bytes());
+    hasher.update(text);
     hex::encode(hasher.finalize())
+}
+
+/// MD5 of the sorted MD5 hashes of every sequence in a reference proteome.
+///
+/// Commands use this for `metadata.reference_proteome_md5` so the value covers
+/// all reference sequences in the input, not only backbones that happen to
+/// carry an alteration.
+pub fn reference_proteome_md5<I, B>(sequences: I) -> String
+where
+    I: IntoIterator<Item = B>,
+    B: AsRef<[u8]>,
+{
+    let mut hashes: Vec<String> = sequences
+        .into_iter()
+        .map(|seq| md5_hex_bytes(seq.as_ref()))
+        .collect();
+    hashes.sort_unstable();
+    md5_hex(&hashes.join("\n"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,7 +178,6 @@ pub struct CarrierRow {
 pub struct Combination {
     pub protein_id: String,
     pub alteration_ids: Vec<String>,
-    pub sequence: String,
     pub sample_ids: Vec<String>,
 }
 
@@ -268,13 +300,13 @@ impl GraphBuilder {
                     "identity".to_string(),
                 )
             };
-        // Include the backbone: two proteins can share a reference
-        // sequence, and the same edit on each must stay a separate
-        // alteration so carriers and combination grouping keep their
-        // protein.
+        // Use the source-independent accession plus the sequence hash as the
+        // backbone key. Two proteins that share a reference sequence but have
+        // different accessions stay separate; the same protein imported from
+        // two sources (COSMIC, VCF, ClinVar, cBioPortal) gets one alteration.
         let alteration_id = md5_hex(&format!(
             "{}:{}:{}:{}:{}:{}",
-            protein.protein_id, protein.sequence_md5, start, end, ref_aa, alt_aa
+            protein.accession, protein.sequence_md5, start, end, ref_aa, alt_aa
         ));
         if !self.alterations.contains_key(&alteration_id) {
             self.alterations.insert(
@@ -341,33 +373,98 @@ impl GraphBuilder {
     }
 
     pub fn write(&self, dir: &Path, mut metadata: GraphMetadata) -> Result<()> {
-        std::fs::create_dir_all(dir)?;
         metadata.schema_version = SCHEMA_VERSION;
         if metadata.reference_proteome_md5.is_empty() {
-            let mut hashes: Vec<&str> = self
-                .proteins
-                .values()
-                .map(|p| p.sequence_md5.as_str())
-                .collect();
-            hashes.sort_unstable();
-            metadata.reference_proteome_md5 = md5_hex(&hashes.join("\n"));
+            metadata.reference_proteome_md5 =
+                reference_proteome_md5(self.proteins.values().map(|p| p.sequence.as_bytes()));
         }
-        write_proteins(dir, &self.proteins)?;
-        write_alterations(dir, &self.alterations)?;
-        write_origins(dir, &self.origins)?;
-        write_samples(dir, &self.samples)?;
-        write_carriers(dir, &self.carriers)?;
-        write_sites(dir, &self.sites)?;
-        let meta_path = dir.join("metadata.json");
-        let file = File::create(meta_path)?;
-        serde_json::to_writer_pretty(BufWriter::new(file), &metadata)?;
-        Ok(())
+        let parent = dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "graph".to_string());
+        let unique = format!(
+            "{}.{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let temp = parent.join(format!(".{name}.{unique}.tmp"));
+        std::fs::create_dir(&temp)?;
+
+        let write_result = (|| -> Result<()> {
+            write_proteins(&temp, &self.proteins)?;
+            write_alterations(&temp, &self.alterations)?;
+            write_origins(&temp, &self.origins)?;
+            write_samples(&temp, &self.samples)?;
+            write_carriers(&temp, &self.carriers)?;
+            write_sites(&temp, &self.sites)?;
+            // metadata.json is written last, after every Parquet table.
+            let meta_path = temp.join("metadata.json");
+            let mut writer = BufWriter::new(File::create(meta_path)?);
+            serde_json::to_writer_pretty(&mut writer, &metadata)?;
+            writer.flush()?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_dir_all(&temp);
+            return Err(err);
+        }
+
+        if !dir.exists() {
+            if let Err(err) = std::fs::rename(&temp, dir) {
+                let _ = std::fs::remove_dir_all(&temp);
+                return Err(err.into());
+            }
+            return Ok(());
+        }
+
+        // Publish by swapping the complete new directory into place. The old
+        // directory is moved aside first and restored if the rename fails, so
+        // a rerun never leaves a mixed half-old/half-new graph.
+        let backup = parent.join(format!(".{name}.{unique}.bak"));
+        if let Err(err) = std::fs::rename(dir, &backup) {
+            let _ = std::fs::remove_dir_all(&temp);
+            return Err(err.into());
+        }
+        match std::fs::rename(&temp, dir) {
+            Ok(()) => {
+                if backup.is_dir() {
+                    let _ = std::fs::remove_dir_all(&backup);
+                } else {
+                    let _ = std::fs::remove_file(&backup);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                let _ = std::fs::rename(&backup, dir);
+                let _ = std::fs::remove_dir_all(&temp);
+                Err(err.into())
+            }
+        }
     }
+}
+
+fn parquet_writer_properties() -> WriterProperties {
+    WriterProperties::builder()
+        .set_compression(Compression::SNAPPY)
+        .set_max_row_group_row_count(Some(128 * 1024))
+        .set_key_value_metadata(Some(vec![KeyValue::new(
+            PARQUET_SCHEMA_VERSION_KEY.to_string(),
+            SCHEMA_VERSION.to_string(),
+        )]))
+        .build()
 }
 
 fn write_batch(path: &Path, schema: Arc<Schema>, columns: Vec<ArrayRef>) -> Result<()> {
     let file = File::create(path).with_context(|| format!("create {}", path.display()))?;
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), None)?;
+    let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(parquet_writer_properties()))?;
     let batch = RecordBatch::try_new(schema, columns)?;
     writer.write(&batch)?;
     writer.close()?;
@@ -420,20 +517,22 @@ fn alterations_schema() -> Arc<Schema> {
 }
 
 fn write_alterations(dir: &Path, alterations: &IndexMap<String, AlterationRow>) -> Result<()> {
-    let ids: Vec<String> = alterations
-        .values()
-        .map(|a| a.alteration_id.clone())
-        .collect();
-    let proteins: Vec<String> = alterations.values().map(|a| a.protein_id.clone()).collect();
-    let starts: Vec<u32> = alterations.values().map(|a| a.start).collect();
-    let ends: Vec<u32> = alterations.values().map(|a| a.end).collect();
-    let refs: Vec<String> = alterations.values().map(|a| a.ref_aa.clone()).collect();
-    let alts: Vec<String> = alterations.values().map(|a| a.alt_aa.clone()).collect();
-    let kinds: Vec<String> = alterations.values().map(|a| a.kind.clone()).collect();
-    let consequences: Vec<Option<String>> = alterations
-        .values()
-        .map(|a| a.consequence.clone())
-        .collect();
+    let mut sorted: Vec<&AlterationRow> = alterations.values().collect();
+    sorted.sort_by(|a, b| {
+        a.protein_id
+            .cmp(&b.protein_id)
+            .then_with(|| a.start.cmp(&b.start))
+            .then_with(|| a.end.cmp(&b.end))
+            .then_with(|| a.alteration_id.cmp(&b.alteration_id))
+    });
+    let ids: Vec<String> = sorted.iter().map(|a| a.alteration_id.clone()).collect();
+    let proteins: Vec<String> = sorted.iter().map(|a| a.protein_id.clone()).collect();
+    let starts: Vec<u32> = sorted.iter().map(|a| a.start).collect();
+    let ends: Vec<u32> = sorted.iter().map(|a| a.end).collect();
+    let refs: Vec<String> = sorted.iter().map(|a| a.ref_aa.clone()).collect();
+    let alts: Vec<String> = sorted.iter().map(|a| a.alt_aa.clone()).collect();
+    let kinds: Vec<String> = sorted.iter().map(|a| a.kind.clone()).collect();
+    let consequences: Vec<Option<String>> = sorted.iter().map(|a| a.consequence.clone()).collect();
     write_batch(
         &dir.join("alterations.parquet"),
         alterations_schema(),
@@ -471,6 +570,8 @@ fn origins_schema() -> Arc<Schema> {
 }
 
 fn write_origins(dir: &Path, origins: &[OriginRow]) -> Result<()> {
+    let mut origins: Vec<&OriginRow> = origins.iter().collect();
+    origins.sort_by_key(|o| o.ordinal);
     let alteration_ids: Vec<String> = origins.iter().map(|o| o.alteration_id.clone()).collect();
     let ordinals: Vec<u64> = origins.iter().map(|o| o.ordinal).collect();
     let headers: Vec<String> = origins.iter().map(|o| o.fasta_header.clone()).collect();
@@ -596,7 +697,50 @@ fn write_sites(dir: &Path, sites: &[SiteRow]) -> Result<()> {
     )
 }
 
+fn check_parquet_schema_version(path: &Path) -> Result<()> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+    let metadata = builder.metadata().file_metadata();
+    if let Some(entries) = metadata.key_value_metadata() {
+        if let Some(entry) = entries
+            .iter()
+            .find(|entry| entry.key == PARQUET_SCHEMA_VERSION_KEY)
+        {
+            let version = entry
+                .value
+                .as_deref()
+                .and_then(|value| value.parse::<u32>().ok())
+                .with_context(|| {
+                    format!(
+                        "{} has an invalid {} value",
+                        path.display(),
+                        PARQUET_SCHEMA_VERSION_KEY
+                    )
+                })?;
+            if version != SCHEMA_VERSION {
+                bail!(
+                    "{} uses schema version {}, this pgatk reads schema version {}",
+                    path.display(),
+                    version,
+                    SCHEMA_VERSION
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read only `metadata.json` (lightweight inspection for consumers that do
+/// not need to materialise every Parquet table).
+pub fn read_graph_metadata(dir: &Path) -> Result<GraphMetadata> {
+    let meta_path = dir.join("metadata.json");
+    let text = std::fs::read_to_string(&meta_path)
+        .with_context(|| format!("open {}", meta_path.display()))?;
+    serde_json::from_str(&text).with_context(|| format!("parse {}", meta_path.display()))
+}
+
 fn read_table(path: &Path) -> Result<Vec<RecordBatch>> {
+    check_parquet_schema_version(path)?;
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
     let reader = builder.build()?;
@@ -634,6 +778,10 @@ pub struct GraphReader {
 
 impl GraphReader {
     pub fn open(dir: &Path) -> Result<Self> {
+        Self::open_filtered(dir, true, true)
+    }
+
+    fn open_filtered(dir: &Path, load_origins: bool, load_carriers: bool) -> Result<Self> {
         let mut proteins = IndexMap::new();
         for batch in read_table(&dir.join("proteins.parquet"))? {
             for row in 0..batch.num_rows() {
@@ -675,50 +823,52 @@ impl GraphReader {
             }
         }
         let mut origins = Vec::new();
-        for batch in read_table(&dir.join("origins.parquet"))? {
-            for row in 0..batch.num_rows() {
-                origins.push(OriginRow {
-                    alteration_id: str_at(&batch, 0, row).unwrap_or_default(),
-                    ordinal: batch
-                        .column(1)
-                        .as_any()
-                        .downcast_ref::<UInt64Array>()
-                        .map(|a| a.value(row))
-                        .unwrap_or(0),
-                    fasta_header: str_at(&batch, 2, row).unwrap_or_default(),
-                    assembly: opt_str_at(&batch, 3, row),
-                    chrom: opt_str_at(&batch, 4, row),
-                    pos: batch
-                        .column(5)
-                        .as_any()
-                        .downcast_ref::<UInt64Array>()
-                        .and_then(|a| {
-                            if a.is_null(row) {
-                                None
-                            } else {
-                                Some(a.value(row))
-                            }
-                        }),
-                    ref_allele: opt_str_at(&batch, 6, row),
-                    alt_allele: opt_str_at(&batch, 7, row),
-                    transcript: opt_str_at(&batch, 8, row),
-                    source_database: opt_str_at(&batch, 9, row),
-                    source_version: opt_str_at(&batch, 10, row),
-                    record_id: opt_str_at(&batch, 11, row),
-                    population_af: batch
-                        .column(12)
-                        .as_any()
-                        .downcast_ref::<Float64Array>()
-                        .and_then(|a| {
-                            if a.is_null(row) {
-                                None
-                            } else {
-                                Some(a.value(row))
-                            }
-                        }),
-                    clinical_significance: opt_str_at(&batch, 13, row),
-                    evidence: opt_str_at(&batch, 14, row),
-                });
+        if load_origins {
+            for batch in read_table(&dir.join("origins.parquet"))? {
+                for row in 0..batch.num_rows() {
+                    origins.push(OriginRow {
+                        alteration_id: str_at(&batch, 0, row).unwrap_or_default(),
+                        ordinal: batch
+                            .column(1)
+                            .as_any()
+                            .downcast_ref::<UInt64Array>()
+                            .map(|a| a.value(row))
+                            .unwrap_or(0),
+                        fasta_header: str_at(&batch, 2, row).unwrap_or_default(),
+                        assembly: opt_str_at(&batch, 3, row),
+                        chrom: opt_str_at(&batch, 4, row),
+                        pos: batch
+                            .column(5)
+                            .as_any()
+                            .downcast_ref::<UInt64Array>()
+                            .and_then(|a| {
+                                if a.is_null(row) {
+                                    None
+                                } else {
+                                    Some(a.value(row))
+                                }
+                            }),
+                        ref_allele: opt_str_at(&batch, 6, row),
+                        alt_allele: opt_str_at(&batch, 7, row),
+                        transcript: opt_str_at(&batch, 8, row),
+                        source_database: opt_str_at(&batch, 9, row),
+                        source_version: opt_str_at(&batch, 10, row),
+                        record_id: opt_str_at(&batch, 11, row),
+                        population_af: batch
+                            .column(12)
+                            .as_any()
+                            .downcast_ref::<Float64Array>()
+                            .and_then(|a| {
+                                if a.is_null(row) {
+                                    None
+                                } else {
+                                    Some(a.value(row))
+                                }
+                            }),
+                        clinical_significance: opt_str_at(&batch, 13, row),
+                        evidence: opt_str_at(&batch, 14, row),
+                    });
+                }
             }
         }
         let mut samples = IndexMap::new();
@@ -734,25 +884,27 @@ impl GraphReader {
             }
         }
         let mut carriers = Vec::new();
-        for batch in read_table(&dir.join("carriers.parquet"))? {
-            for row in 0..batch.num_rows() {
-                carriers.push(CarrierRow {
-                    alteration_id: str_at(&batch, 0, row).unwrap_or_default(),
-                    sample_id: str_at(&batch, 1, row).unwrap_or_default(),
-                    genotype: opt_str_at(&batch, 2, row),
-                    phase_set: opt_str_at(&batch, 3, row),
-                    haplotype: batch
-                        .column(4)
-                        .as_any()
-                        .downcast_ref::<UInt8Array>()
-                        .and_then(|a| {
-                            if a.is_null(row) {
-                                None
-                            } else {
-                                Some(a.value(row))
-                            }
-                        }),
-                });
+        if load_carriers {
+            for batch in read_table(&dir.join("carriers.parquet"))? {
+                for row in 0..batch.num_rows() {
+                    carriers.push(CarrierRow {
+                        alteration_id: str_at(&batch, 0, row).unwrap_or_default(),
+                        sample_id: str_at(&batch, 1, row).unwrap_or_default(),
+                        genotype: opt_str_at(&batch, 2, row),
+                        phase_set: opt_str_at(&batch, 3, row),
+                        haplotype: batch
+                            .column(4)
+                            .as_any()
+                            .downcast_ref::<UInt8Array>()
+                            .and_then(|a| {
+                                if a.is_null(row) {
+                                    None
+                                } else {
+                                    Some(a.value(row))
+                                }
+                            }),
+                    });
+                }
             }
         }
         Ok(Self {
@@ -765,10 +917,14 @@ impl GraphReader {
     }
 
     pub fn mutant_sequence(&self, origin: &OriginRow) -> Result<String> {
+        self.mutant_sequence_for_alteration(&origin.alteration_id)
+    }
+
+    pub fn mutant_sequence_for_alteration(&self, alteration_id: &str) -> Result<String> {
         let alteration = self
             .alterations
-            .get(&origin.alteration_id)
-            .with_context(|| format!("missing alteration {}", origin.alteration_id))?;
+            .get(alteration_id)
+            .with_context(|| format!("missing alteration {alteration_id}"))?;
         let protein = self
             .proteins
             .get(&alteration.protein_id)
@@ -800,9 +956,12 @@ impl GraphReader {
     /// Enumerate compatible alterations carried on one sample haplotype.
     ///
     /// Only non-overlapping edits on the same `(sample, phase_set, haplotype)`
-    /// are combined. Frameshift/stop-gain/stop-loss alterations end the
-    /// haplotype. `max_alterations` is capped at 8 to avoid combinatorial
-    /// explosions; pass 1 to disable combinations.
+    /// whose start positions lie within [`MAX_COMBINATION_SPAN_AA`] are
+    /// combined. Frameshift/stop-gain/stop-loss alterations end the haplotype.
+    /// `max_alterations` is capped at 8 and combinations are capped per
+    /// protein; reaching the cap stops adding combinations for that protein
+    /// (with a warning) instead of aborting the whole export. Pass 1 to disable
+    /// combinations.
     pub fn enumerate_combinations(&self, max_alterations: usize) -> Result<Vec<Combination>> {
         self.enumerate_combinations_with_limit(max_alterations, MAX_COMBINATIONS_PER_PROTEIN)
     }
@@ -835,8 +994,9 @@ impl GraphReader {
             }
         }
 
-        let mut combinations: IndexMap<Vec<String>, Combination> = IndexMap::new();
+        let mut combinations: IndexMap<(String, Vec<String>), Combination> = IndexMap::new();
         let mut combination_counts: HashMap<String, usize> = HashMap::new();
+        let mut truncated_proteins: HashSet<String> = HashSet::new();
         for ((sample_id, _, _), carriers) in groups {
             let mut by_protein: IndexMap<String, Vec<&AlterationRow>> = IndexMap::new();
             for carrier in carriers {
@@ -851,6 +1011,9 @@ impl GraphReader {
                 }
             }
             for (protein_id, mut alterations) in by_protein {
+                if truncated_proteins.contains(&protein_id) {
+                    continue;
+                }
                 alterations.sort_by_key(|a| (a.start, a.end, a.alteration_id.clone()));
                 alterations.dedup_by_key(|a| a.alteration_id.clone());
                 if alterations.len() < 2 {
@@ -860,9 +1023,10 @@ impl GraphReader {
                     continue;
                 };
                 let mut chosen = Vec::new();
+                let mut truncated = false;
                 enumerate_group(
                     &alterations,
-                    &protein.sequence,
+                    protein.sequence.len(),
                     0,
                     max_alterations,
                     &mut chosen,
@@ -870,7 +1034,14 @@ impl GraphReader {
                     &mut combination_counts,
                     max_combinations_per_protein,
                     &sample_id,
+                    &mut truncated,
                 )?;
+                if truncated {
+                    eprintln!(
+                        "Warning: capped combinations for protein {protein_id} at {max_combinations_per_protein}; skipping further combinations for this protein."
+                    );
+                    truncated_proteins.insert(protein_id);
+                }
             }
         }
 
@@ -881,6 +1052,33 @@ impl GraphReader {
                 .then_with(|| a.alteration_ids.cmp(&b.alteration_ids))
         });
         Ok(out)
+    }
+
+    /// Reconstruct a combination's protein sequence from the reference and its
+    /// edits. Combinations store only alteration ids, so enumeration does not
+    /// retain a full protein sequence per combination in memory.
+    pub fn combination_sequence(&self, combination: &Combination) -> Result<String> {
+        let protein = self
+            .proteins
+            .get(&combination.protein_id)
+            .with_context(|| format!("missing protein {}", combination.protein_id))?;
+        let mut edits = Vec::with_capacity(combination.alteration_ids.len());
+        for alteration_id in &combination.alteration_ids {
+            let alteration = self
+                .alterations
+                .get(alteration_id)
+                .with_context(|| format!("missing alteration {alteration_id}"))?;
+            if alteration.protein_id != combination.protein_id {
+                bail!(
+                    "alteration {} belongs to protein {}, not {}",
+                    alteration_id,
+                    alteration.protein_id,
+                    combination.protein_id
+                );
+            }
+            edits.push(alteration);
+        }
+        apply_edits(&protein.sequence, &edits)
     }
 
     /// Export one FASTA entry per origin, ordered by the source ordinal, and
@@ -903,20 +1101,13 @@ impl GraphReader {
         max_alterations: usize,
         max_combinations_per_protein: usize,
     ) -> Result<usize> {
-        // Enumerate before touching the destination so a combination-limit
-        // error never leaves a partial FASTA behind.
         let combinations =
             self.enumerate_combinations_with_limit(max_alterations, max_combinations_per_protein)?;
-        let mut origins: Vec<&OriginRow> = self.origins.iter().collect();
-        origins.sort_by_key(|o| o.ordinal);
-        let mut rendered_origins = Vec::with_capacity(origins.len());
-        for origin in origins {
-            rendered_origins.push((origin.fasta_header.clone(), self.mutant_sequence(origin)?));
-        }
+        let origins = self.unique_origins_by_ordinal();
         write_fasta_atomic(path, |out| {
-            for (header, sequence) in &rendered_origins {
-                writeln!(out, ">{header}")?;
-                writeln!(out, "{sequence}")?;
+            for origin in &origins {
+                writeln!(out, ">{}", origin.fasta_header)?;
+                writeln!(out, "{}", self.mutant_sequence(origin)?)?;
             }
             for combination in &combinations {
                 let header = format!(
@@ -925,7 +1116,7 @@ impl GraphReader {
                     combination.alteration_ids.join("+")
                 );
                 writeln!(out, ">{header}")?;
-                writeln!(out, "{}", combination.sequence)?;
+                writeln!(out, "{}", self.combination_sequence(combination)?)?;
             }
             Ok(())
         })?;
@@ -934,24 +1125,125 @@ impl GraphReader {
 
     /// Export one FASTA entry per origin, ordered by the source ordinal.
     pub fn export_fasta(&self, path: &Path) -> Result<()> {
-        let mut origins: Vec<&OriginRow> = self.origins.iter().collect();
-        origins.sort_by_key(|o| o.ordinal);
-        let mut rendered = Vec::with_capacity(origins.len());
-        for origin in origins {
-            rendered.push((origin.fasta_header.clone(), self.mutant_sequence(origin)?));
-        }
+        let origins = self.unique_origins_by_ordinal();
         write_fasta_atomic(path, |out| {
-            for (header, sequence) in &rendered {
-                writeln!(out, ">{header}")?;
-                writeln!(out, "{sequence}")?;
+            for origin in &origins {
+                writeln!(out, ">{}", origin.fasta_header)?;
+                writeln!(out, "{}", self.mutant_sequence(origin)?)?;
             }
             Ok(())
         })
     }
+
+    /// Flat pgatk FASTA files deduplicate repeated headers (COSMIC and
+    /// cBioPortal can have many source rows behind one header). Keep the first
+    /// origin in source order so export reproduces the flat output while the
+    /// graph retains every origin row.
+    fn unique_origins_by_ordinal(&self) -> Vec<&OriginRow> {
+        let mut origins: Vec<&OriginRow> = self.origins.iter().collect();
+        origins.sort_by_key(|o| o.ordinal);
+        let mut seen: HashSet<&str> = HashSet::new();
+        origins
+            .into_iter()
+            .filter(|o| seen.insert(o.fasta_header.as_str()))
+            .collect()
+    }
 }
 
-fn is_terminal_alteration(alteration: &AlterationRow) -> bool {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportSummary {
+    pub fasta_entries: usize,
+    pub proteins: usize,
+    pub alterations: usize,
+    pub carriers: usize,
+    pub combinations: usize,
+}
+
+fn parquet_row_count(path: &Path) -> Result<usize> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+    Ok(builder.metadata().file_metadata().num_rows() as usize)
+}
+
+/// Export a graph directory without materialising `origins.parquet` (or
+/// `carriers.parquet` when combinations are disabled) in memory.
+///
+/// Origins are streamed in `ordinal` order in bounded Arrow batches.
+pub fn export_fasta_from_dir(
+    dir: &Path,
+    path: &Path,
+    max_alterations: usize,
+) -> Result<ExportSummary> {
+    let reader = GraphReader::open_filtered(dir, false, max_alterations >= 2)?;
+    let combinations = if max_alterations >= 2 {
+        reader.enumerate_combinations_with_limit(max_alterations, MAX_COMBINATIONS_PER_PROTEIN)?
+    } else {
+        Vec::new()
+    };
+    let carriers = if max_alterations >= 2 {
+        reader.carriers.len()
+    } else {
+        parquet_row_count(&dir.join("carriers.parquet"))?
+    };
+    let origins_path = dir.join("origins.parquet");
+    let mut origin_entries = 0usize;
+    write_fasta_atomic(path, |out| {
+        check_parquet_schema_version(&origins_path)?;
+        let file = File::open(&origins_path)
+            .with_context(|| format!("open {}", origins_path.display()))?;
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+        let parquet_reader = builder.with_batch_size(8192).build()?;
+        let mut seen_headers: HashSet<String> = HashSet::new();
+        for batch in parquet_reader {
+            let batch = batch?;
+            let ids = batch
+                .column_by_name("alteration_id")
+                .and_then(|column| column.as_any().downcast_ref::<StringArray>())
+                .context("origins.parquet missing alteration_id")?;
+            let headers = batch
+                .column_by_name("fasta_header")
+                .and_then(|column| column.as_any().downcast_ref::<StringArray>())
+                .context("origins.parquet missing fasta_header")?;
+            for row in 0..batch.num_rows() {
+                let header = headers.value(row);
+                if !seen_headers.insert(header.to_string()) {
+                    continue;
+                }
+                let sequence = reader.mutant_sequence_for_alteration(ids.value(row))?;
+                writeln!(out, ">{header}")?;
+                writeln!(out, "{sequence}")?;
+                origin_entries += 1;
+            }
+        }
+        for combination in &combinations {
+            let header = format!(
+                "{}:{}",
+                combination.protein_id,
+                combination.alteration_ids.join("+")
+            );
+            writeln!(out, ">{header}")?;
+            writeln!(out, "{}", reader.combination_sequence(combination)?)?;
+        }
+        Ok(())
+    })?;
+    Ok(ExportSummary {
+        fasta_entries: origin_entries + combinations.len(),
+        proteins: reader.proteins.len(),
+        alterations: reader.alterations.len(),
+        carriers,
+        combinations: combinations.len(),
+    })
+}
+
+fn is_terminal_alteration(alteration: &AlterationRow, protein_len: usize) -> bool {
     if matches!(alteration.kind.as_str(), "stop_gained" | "stop_lost") {
+        return true;
+    }
+    if alteration.alt_aa.contains('*') || alteration.ref_aa.contains('*') {
+        return true;
+    }
+    let changes_length = alteration.alt_aa.len() != alteration.ref_aa.len();
+    if changes_length && alteration.end as usize >= protein_len {
         return true;
     }
     match alteration.consequence.as_deref() {
@@ -992,41 +1284,42 @@ fn apply_edits(protein: &str, edits: &[&AlterationRow]) -> Result<String> {
 #[allow(clippy::too_many_arguments)]
 fn enumerate_group(
     alterations: &[&AlterationRow],
-    protein: &str,
+    protein_len: usize,
     start_idx: usize,
     max_alterations: usize,
     chosen: &mut Vec<usize>,
-    combinations: &mut IndexMap<Vec<String>, Combination>,
+    combinations: &mut IndexMap<(String, Vec<String>), Combination>,
     combination_counts: &mut HashMap<String, usize>,
     max_combinations_per_protein: usize,
     sample_id: &str,
+    truncated: &mut bool,
 ) -> Result<()> {
+    if *truncated {
+        return Ok(());
+    }
     if chosen.len() >= 2 {
         let edits: Vec<&AlterationRow> = chosen.iter().map(|&i| alterations[i]).collect();
-        let sequence = apply_edits(protein, &edits)?;
         let ids: Vec<String> = edits.iter().map(|a| a.alteration_id.clone()).collect();
-        let protein_id = &edits[0].protein_id;
-        if !combinations.contains_key(&ids) {
+        let protein_id = edits[0].protein_id.clone();
+        let key = (protein_id.clone(), ids.clone());
+        if !combinations.contains_key(&key) {
             let count = combination_counts.entry(protein_id.clone()).or_insert(0);
             if *count >= max_combinations_per_protein {
-                anyhow::bail!(
-                    "more than {max_combinations_per_protein} protein combinations for {protein_id}; \
-                     lower --max-alterations or split the graph by sample"
-                );
+                *truncated = true;
+                return Ok(());
             }
             *count += 1;
         }
         combinations
-            .entry(ids.clone())
+            .entry(key)
             .and_modify(|c| {
                 if !c.sample_ids.iter().any(|s| s == sample_id) {
                     c.sample_ids.push(sample_id.to_string());
                 }
             })
             .or_insert_with(|| Combination {
-                protein_id: edits[0].protein_id.clone(),
+                protein_id,
                 alteration_ids: ids,
-                sequence,
                 sample_ids: vec![sample_id.to_string()],
             });
     }
@@ -1034,9 +1327,23 @@ fn enumerate_group(
         return Ok(());
     }
     for i in start_idx..alterations.len() {
+        if *truncated {
+            break;
+        }
+        if let Some(&first) = chosen.first() {
+            // Alterations are sorted by start; once the first edit is more
+            // than one peptide length behind, no later edit can join it.
+            if alterations[i]
+                .start
+                .saturating_sub(alterations[first].start)
+                > MAX_COMBINATION_SPAN_AA
+            {
+                break;
+            }
+        }
         if let Some(&last) = chosen.last() {
             let last_alt = alterations[last];
-            if is_terminal_alteration(last_alt) {
+            if is_terminal_alteration(last_alt, protein_len) {
                 break;
             }
             if last_alt.end > alterations[i].start {
@@ -1052,7 +1359,7 @@ fn enumerate_group(
         chosen.push(i);
         enumerate_group(
             alterations,
-            protein,
+            protein_len,
             i + 1,
             max_alterations,
             chosen,
@@ -1060,6 +1367,7 @@ fn enumerate_group(
             combination_counts,
             max_combinations_per_protein,
             sample_id,
+            truncated,
         )?;
         chosen.pop();
     }
@@ -1224,7 +1532,10 @@ mod tests {
         assert_eq!(reader.enumerate_combinations(1).unwrap().len(), 0);
         let combinations = reader.enumerate_combinations(2).unwrap();
         assert_eq!(combinations.len(), 1);
-        assert_eq!(combinations[0].sequence, "APEPTIDER");
+        assert_eq!(
+            reader.combination_sequence(&combinations[0]).unwrap(),
+            "APEPTIDER"
+        );
         assert_eq!(combinations[0].sample_ids, vec!["S1".to_string()]);
     }
 
@@ -1296,29 +1607,224 @@ mod tests {
     }
 
     #[test]
-    fn failed_combination_export_does_not_touch_destination() {
+    fn combination_limit_caps_per_protein_without_aborting_export() {
         let reader = graph_with_two_multi_variant_proteins();
         let dir = tempdir().unwrap();
         let existing = dir.path().join("existing.fa");
         std::fs::write(&existing, "old contents\n").unwrap();
-        let err = reader
+        let count = reader
             .export_fasta_with_combinations_limit(&existing, 2, 2)
-            .unwrap_err();
-        assert!(err.to_string().contains("protein combinations"));
-        assert_eq!(
-            std::fs::read_to_string(&existing).unwrap(),
-            "old contents\n"
-        );
-        let fresh = dir.path().join("fresh.fa");
-        let err = reader
-            .export_fasta_with_combinations_limit(&fresh, 2, 2)
-            .unwrap_err();
-        assert!(err.to_string().contains("protein combinations"));
-        assert!(!fresh.exists());
+            .unwrap();
+        assert_eq!(count, 4);
+        let text = std::fs::read_to_string(&existing).unwrap();
+        assert_ne!(text, "old contents\n");
+        assert_eq!(text.matches('>').count(), 3 + 3 + 4);
+        assert_eq!(text.matches(">P1:").count(), 2);
+        assert_eq!(text.matches(">P2:").count(), 2);
         let leftovers: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .filter(|n| n.to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn terminality_uses_the_edit_sequence_and_stops_combination() {
+        let truncating = AlterationRow {
+            alteration_id: "a".to_string(),
+            protein_id: "P1".to_string(),
+            start: 5,
+            end: 9,
+            ref_aa: "IDEK".to_string(),
+            alt_aa: String::new(),
+            kind: "deletion".to_string(),
+            consequence: None,
+        };
+        assert!(is_terminal_alteration(&truncating, 9));
+        let stop = AlterationRow {
+            start: 2,
+            end: 3,
+            ref_aa: "A".to_string(),
+            alt_aa: "*".to_string(),
+            kind: "complex".to_string(),
+            consequence: None,
+            ..truncating.clone()
+        };
+        assert!(is_terminal_alteration(&stop, 9));
+        let missense = AlterationRow {
+            start: 2,
+            end: 3,
+            ref_aa: "A".to_string(),
+            alt_aa: "G".to_string(),
+            kind: "substitution".to_string(),
+            consequence: None,
+            ..truncating
+        };
+        assert!(!is_terminal_alteration(&missense, 9));
+    }
+
+    #[test]
+    fn combinations_are_restricted_to_one_peptide_window() {
+        let mut builder = GraphBuilder::new();
+        let sequence = format!("M{}K", "A".repeat(100));
+        let protein = ProteinRow::new("P1", "P1", None, None, sequence.clone());
+        let mut ids = Vec::new();
+        for pos in [10usize, 20, 80] {
+            let mut mutant: Vec<char> = sequence.chars().collect();
+            mutant[pos] = 'G';
+            let id = builder
+                .add_variant(
+                    protein.clone(),
+                    &mutant.into_iter().collect::<String>(),
+                    None,
+                    OriginDraft {
+                        fasta_header: format!("v{pos}"),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            builder.add_carrier(CarrierRow {
+                alteration_id: id.clone(),
+                sample_id: "S1".to_string(),
+                genotype: Some("1|1".to_string()),
+                phase_set: Some("ps".to_string()),
+                haplotype: Some(0),
+            });
+            ids.push(id);
+        }
+        let dir = tempdir().unwrap();
+        builder
+            .write(
+                dir.path(),
+                GraphMetadata {
+                    schema_version: SCHEMA_VERSION,
+                    pgatk_version: "test".to_string(),
+                    reference_proteome_md5: String::new(),
+                    assembly: None,
+                    annotation_release: None,
+                    settings: serde_json::json!({}),
+                },
+            )
+            .unwrap();
+        let reader = GraphReader::open(dir.path()).unwrap();
+        let combinations = reader.enumerate_combinations(3).unwrap();
+        assert_eq!(combinations.len(), 1);
+        assert_eq!(combinations[0].alteration_ids.len(), 2);
+        assert!(combinations[0].alteration_ids.contains(&ids[0]));
+        assert!(combinations[0].alteration_ids.contains(&ids[1]));
+    }
+
+    #[test]
+    fn alteration_ids_use_stable_accession_not_local_protein_id() {
+        let mut first = GraphBuilder::new();
+        let a = first
+            .add_variant(
+                ProteinRow::new("COSMIC:G:1", "T1", None, None, "MPEPTIDEK"),
+                "APEPTIDEK",
+                None,
+                OriginDraft {
+                    fasta_header: "a".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let mut second = GraphBuilder::new();
+        let b = second
+            .add_variant(
+                ProteinRow::new("T1", "T1", None, None, "MPEPTIDEK"),
+                "APEPTIDEK",
+                None,
+                OriginDraft {
+                    fasta_header: "b".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let c = second
+            .add_variant(
+                ProteinRow::new("T2", "T2", None, None, "MPEPTIDEK"),
+                "APEPTIDEK",
+                None,
+                OriginDraft {
+                    fasta_header: "c".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(a, b);
+        assert_ne!(b, c);
+    }
+
+    #[test]
+    fn graph_write_is_atomic_and_parquet_layout_is_sorted_with_metadata() {
+        let mut builder = GraphBuilder::new();
+        let protein = ProteinRow::new("P1", "P1", None, None, "MPEPTIDEK");
+        for (mutant, i) in [("MPEPTIDQK", 2u32), ("APEPTIDEK", 0u32)].into_iter() {
+            builder
+                .add_variant(
+                    protein.clone(),
+                    mutant,
+                    None,
+                    OriginDraft {
+                        fasta_header: format!("v{i}"),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        let dir = tempdir().unwrap();
+        let graph_dir = dir.path().join("graph");
+        let metadata = || GraphMetadata {
+            schema_version: SCHEMA_VERSION,
+            pgatk_version: "test".to_string(),
+            reference_proteome_md5: String::new(),
+            assembly: None,
+            annotation_release: None,
+            settings: serde_json::json!({}),
+        };
+        builder.write(&graph_dir, metadata()).unwrap();
+        builder.write(&graph_dir, metadata()).unwrap();
+        let reader = GraphReader::open(&graph_dir).unwrap();
+        assert_eq!(reader.alterations.len(), 2);
+
+        let file = File::open(graph_dir.join("alterations.parquet")).unwrap();
+        let parquet = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+        let meta = parquet.metadata().file_metadata();
+        let kv = meta
+            .key_value_metadata()
+            .unwrap()
+            .iter()
+            .find(|kv| kv.key == PARQUET_SCHEMA_VERSION_KEY)
+            .unwrap();
+        assert_eq!(kv.value.as_deref(), Some("1"));
+        let compressed = parquet
+            .metadata()
+            .row_groups()
+            .iter()
+            .flat_map(|rg| rg.columns())
+            .all(|col| col.compression() != Compression::UNCOMPRESSED);
+        assert!(compressed);
+        let batches: Vec<RecordBatch> = parquet
+            .build()
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(batches[0].num_rows(), 2);
+        let starts = batches[0]
+            .column(2)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .unwrap();
+        assert_eq!((starts.value(0), starts.value(1)), (0, 7));
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp") || n.ends_with(".bak"))
             .collect();
         assert!(leftovers.is_empty());
     }

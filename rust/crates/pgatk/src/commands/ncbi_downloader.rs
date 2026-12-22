@@ -5,7 +5,7 @@ use pgatk_core::config::{self, as_string, lookup};
 use pgatk_core::logging;
 
 use crate::cli::NcbiDownloaderArgs;
-use crate::commands::download::download_file;
+use crate::commands::download::{download_file_verified, fetch_checksum_map, fetch_sidecar_md5};
 use crate::commands::gffread;
 
 const REFSEQ_GRCH38: &str =
@@ -52,6 +52,14 @@ pub fn run(args: NcbiDownloaderArgs) -> Result<()> {
         format!("{build}_latest_assembly_report.txt"),
     ];
     let clinvar_files = ["clinvar.vcf.gz", "clinvar.vcf.gz.tbi"];
+    let refseq_checksums = fetch_checksum_map(&[
+        format!("{refseq_base}md5checksums.txt"),
+        format!("{refseq_base}CHECKSUMS"),
+    ]);
+    let clinvar_checksums = fetch_checksum_map(&[
+        format!("{clinvar_base}md5checksums.txt"),
+        format!("{clinvar_base}CHECKSUMS"),
+    ]);
     let mut downloaded = Vec::new();
     let mut failed = Vec::new();
     let total = refseq_files.len() + clinvar_files.len();
@@ -68,8 +76,18 @@ pub fn run(args: NcbiDownloaderArgs) -> Result<()> {
             downloaded.push(local);
             continue;
         }
+        let expected = refseq_checksums
+            .get(name)
+            .cloned()
+            .or_else(|| fetch_sidecar_md5(&url, name));
         logging::info(&format!("[{index}/{total}] Downloading: {url}"));
-        if let Some(result) = download_file(&url, &local.to_string_lossy(), name, args.force) {
+        if let Some(result) = download_file_verified(
+            &url,
+            &local.to_string_lossy(),
+            name,
+            args.force,
+            expected.as_deref(),
+        ) {
             logging::info(&format!("Saved: {result}"));
             downloaded.push(PathBuf::from(result));
         } else {
@@ -89,8 +107,18 @@ pub fn run(args: NcbiDownloaderArgs) -> Result<()> {
             downloaded.push(local);
             continue;
         }
+        let expected = clinvar_checksums
+            .get(name)
+            .cloned()
+            .or_else(|| fetch_sidecar_md5(&url, name));
         logging::info(&format!("[{index}/{total}] Downloading: {url}"));
-        if let Some(result) = download_file(&url, &local.to_string_lossy(), name, args.force) {
+        if let Some(result) = download_file_verified(
+            &url,
+            &local.to_string_lossy(),
+            name,
+            args.force,
+            expected.as_deref(),
+        ) {
             logging::info(&format!("Saved: {result}"));
             downloaded.push(PathBuf::from(result));
         } else {

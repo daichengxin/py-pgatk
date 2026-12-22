@@ -1,10 +1,10 @@
 # Human-scale benchmark results
 
-Measured on 2026-12-14 with the release binary and the legacy Python checkout
-(`/tmp/pgatk-py-base`, `PGATK_USE_PYTHON=1`, Python 3.9). Wall clock and peak
-RSS come from `/usr/bin/time -v`. Both implementations were run with `-w 8`;
-the machine has 112 logical cores and 125 GiB RAM, so the numbers compare the
-same requested worker count rather than whole-machine saturation.
+Measured on 2026-12-14 with the release binary and a legacy Python checkout
+(`PGATK_USE_PYTHON=1`, Python 3.9). Wall clock and peak RSS come from
+`/usr/bin/time -v`. Both implementations were run on the same machine with
+`-w 8`, so the numbers compare the same requested worker count rather than
+whole-machine saturation.
 
 ## Data
 
@@ -32,10 +32,10 @@ same requested worker count rather than whole-machine saturation.
 | Workload | Rust | Python baseline | Speed-up |
 |---|---|---|---|
 | `clinvar-to-proteindb`, 200k records, `-w 8` | **43.96 s / 1.29 GB** | 8m19.25s / 2.64 GB | **11.3x** |
-| `clinvar-to-proteindb`, full 2,987,354 records, `-w 8` | **10m52.21s / 4.80 GB** | not run (linear estimate from 200k: ~2h) | — |
-| `blast_get_position`, 1,000 mutated PSMs, `-n 8` | **2.51 s / 228 MB** | stopped after 13 min at 0/11 unique peptides | order of magnitude |
+| `clinvar-to-proteindb`, full 2,987,354 records, `-w 8` | **10m52.21s / 4.80 GB** | not run (extrapolated from 200k, not a measurement) | — |
+| `blast_get_position`, 1,000 mutated PSMs, `-n 8` | **2.51 s / 228 MB** | stopped after 13 min at 0/11 unique peptides (no completed baseline) | — |
 | `cbioportal-to-proteindb`, 31,157 real TCGA MAFs | **3.31 s / 827 MB** | 53.58 s / 1.27 GB | **16.2x** |
-| `cosmic-to-proteindb`, 30,476 real TCGA mutations in COSMIC schema | **3.13 s / 51 MB** | 16.63 s / 217 MB | **5.3x** |
+| `cosmic-to-proteindb`, 30,476 real TCGA-BRCA MAF rows converted to COSMIC TSV schema (not a COSMIC release) | **3.13 s / 51 MB** | 16.63 s / 217 MB | **5.3x** |
 | `vcf-to-proteindb`, 78,641 real gnomAD VEP records | **6.97 s / 19 MB** | 9.68 s / 233 MB | **1.4x** |
 
 The full ClinVar run produced **16,454,152 protein sequences** (32 GB FASTA).
@@ -57,14 +57,14 @@ Peak RSS grows with the deduplication set and does not grow after the input
 ```bash
 python rust/benchmarks/human_scale.py \
   --rust rust/target/release/pgatk \
-  --python /home/daichengxin/anaconda3/envs/py39/bin/python \
-  --python-src /tmp/pgatk-py-base \
-  --protein-fasta /home/daichengxin/databases/UP000005640_9606.fasta \
-  --psm-csv /Data/daicx/pgatk-bench/psms_mut_1000.csv \
-  --vcf /Data/daicx/pgatk-bench/clinvar200k.vcf \
-  --gtf /Data/daicx/pgatk-bench/gencode.v37.gtf \
-  --cdna-fasta /Data/daicx/pgatk-bench/ref_annot.cdna.fa \
-  --assembly-report /tmp/pgatk-bench/assembly_report_chr.tsv \
+  --python /path/to/py39/bin/python \
+  --python-src /path/to/legacy-pgatk-checkout \
+  --protein-fasta /path/to/UP000005640_9606.fasta \
+  --psm-csv /path/to/psms_mut_1000.csv \
+  --vcf /path/to/clinvar200k.vcf \
+  --gtf /path/to/gencode.v37.gtf \
+  --cdna-fasta /path/to/ref_annot.cdna.fa \
+  --assembly-report /path/to/assembly_report_chr.tsv \
   --threads 8
 ```
 
