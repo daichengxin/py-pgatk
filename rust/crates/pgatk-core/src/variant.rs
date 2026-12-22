@@ -294,7 +294,7 @@ pub fn write_output<W: Write>(
         if write_i {
             writeln!(writer, ">{}_{}{}", seq_id, i + 1, formatted_desc)?;
         } else {
-            writeln!(writer, ">{}{}", seq_id, formatted_desc)?;
+            writeln!(writer, ">{seq_id}{formatted_desc}")?;
         }
         writeln!(writer, "{orf}")?;
     }

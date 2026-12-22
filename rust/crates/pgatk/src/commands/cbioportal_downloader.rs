@@ -530,8 +530,7 @@ pub fn run(args: CbioportalDownloaderArgs) -> Result<()> {
         } else {
             if !available.iter().any(|id| id == download_study) {
                 bail!(
-                    "The following study accession '{}' is not present in cBioPortal Studies",
-                    download_study
+                    "The following study accession '{download_study}' is not present in cBioPortal Studies"
                 );
             }
             vec![download_study.to_string()]

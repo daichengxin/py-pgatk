@@ -296,7 +296,7 @@ impl<'a> Downloader<'a> {
                 .map(|n| n.to_string())
                 .chain(["X", "Y", "MT"].map(str::to_string))
             {
-                let file = format!("{display_name}_incl_consequences-chr{}.vcf.gz", chr);
+                let file = format!("{display_name}_incl_consequences-chr{chr}.vcf.gz");
                 let downloaded = self.fetch(&format!("{base_url}{file}"), &file);
                 if first {
                     if downloaded.is_some() {

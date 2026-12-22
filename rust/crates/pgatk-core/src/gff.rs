@@ -297,7 +297,7 @@ impl GffDb {
                 let id = if *count == 0 {
                     raw_id.clone()
                 } else {
-                    format!("{}_{}", raw_id, count)
+                    format!("{raw_id}_{count}")
                 };
                 *count += 1;
                 let stripped = id.strip_prefix("rna-").unwrap_or(&id);

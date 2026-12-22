@@ -117,8 +117,7 @@ pub fn run(args: CosmicToProteindbArgs) -> Result<()> {
         )?;
         if sample_groups.is_empty() {
             logging::warning(&format!(
-                "clinical_sample_file '{}' produced no phenotype mappings; falling back to direct filter-column lookup in the mutation file.",
-                clinical_sample_file
+                "clinical_sample_file '{clinical_sample_file}' produced no phenotype mappings; falling back to direct filter-column lookup in the mutation file."
             ));
         }
     }
@@ -149,8 +148,7 @@ pub fn run(args: CosmicToProteindbArgs) -> Result<()> {
     };
     if sample_groups.is_empty() && !filter_column.is_empty() && filter_col.is_none() {
         logging::warning(&format!(
-            "Filter column '{}' not found in COSMIC header. Filtering disabled.",
-            filter_column
+            "Filter column '{filter_column}' not found in COSMIC header. Filtering disabled."
         ));
     }
 

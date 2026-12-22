@@ -294,19 +294,11 @@ fn safe_extract_tar(tar_path: &Path, dest_dir: &Path) -> Result<()> {
                 .components()
                 .any(|c| matches!(c, Component::ParentDir))
         {
-            bail!(
-                "Refusing to extract tar member {:?}: would escape target dir {:?}",
-                path,
-                dest
-            );
+            bail!("Refusing to extract tar member {path:?}: would escape target dir {dest:?}");
         }
         if let Some(link) = entry.link_name()? {
             if link.is_absolute() || link.components().any(|c| matches!(c, Component::ParentDir)) {
-                bail!(
-                    "Refusing to extract tar member {:?}: unsafe link target {:?}",
-                    path,
-                    link
-                );
+                bail!("Refusing to extract tar member {path:?}: unsafe link target {link:?}");
             }
         }
         let target = dest.join(&normalized);

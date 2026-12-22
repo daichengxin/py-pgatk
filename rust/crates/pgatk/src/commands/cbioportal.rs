@@ -139,8 +139,7 @@ fn load_gff_features(
         ),
         None => {
             logging::warning(&format!(
-                "Transcript {} not found in GFF annotation database.",
-                transcript_id
+                "Transcript {transcript_id} not found in GFF annotation database."
             ));
             (None, None, Vec::new())
         }
@@ -763,8 +762,7 @@ pub fn run(args: CbioportalToProteindbArgs) -> Result<()> {
                     if gff_chrom_norm != maf_chrom_norm {
                         if gene_name_candidates.is_none() {
                             logging::warning(&format!(
-                                "Chromosome mismatch for {}: GFF={} MAF={}",
-                                cand, feat_chrom, var_chrom
+                                "Chromosome mismatch for {cand}: GFF={feat_chrom} MAF={var_chrom}"
                             ));
                         }
                         continue;
